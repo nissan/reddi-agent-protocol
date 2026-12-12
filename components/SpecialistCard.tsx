@@ -2,7 +2,7 @@ import Link from "next/link"
 
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
-import { listingPrice } from "@/lib/directory/listing-price"
+import { listingPrice, perCallSolLabel } from "@/lib/directory/listing-price"
 import { cn } from "@/lib/utils"
 
 interface SpecialistCardProps {
@@ -16,7 +16,7 @@ interface SpecialistCardProps {
   attested?: boolean
   health?: "online" | "offline" | "unknown"
   freshnessState?: "fresh" | "warm" | "stale" | "unknown"
-  ratePerCall?: number
+  ratePerCall?: number | bigint | string
   /** Per-token prices in US dollars per million tokens, when the listing is priced per token (#908). */
   inputPerMillionUsd?: number
   outputPerMillionUsd?: number
@@ -46,11 +46,6 @@ function avatarGradient(seed: string) {
   ]
   const index = [...seed].reduce((acc, char) => acc + char.charCodeAt(0), 0) % palette.length
   return palette[index]
-}
-
-function formatSol(lamports?: number) {
-  if (!lamports) return "free"
-  return `◎ ${(lamports / 1_000_000_000).toFixed(4)} SOL/call`
 }
 
 export function SpecialistCard({
@@ -201,7 +196,7 @@ export function SpecialistCard({
 
           <div className="flex items-center justify-between gap-2 text-xs text-gray-300">
             <span title="Score out of 100, from ratings on paid jobs">⭐ {Math.round(reputationScore / 100)}</span>
-            {price ? null : <span>{formatSol(ratePerCall)}</span>}
+            {price ? null : <span>{perCallSolLabel(ratePerCall)}</span>}
             {attested ? (
               <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-[11px] text-emerald-300">
                 Attested

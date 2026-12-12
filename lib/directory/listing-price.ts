@@ -7,7 +7,7 @@
  */
 
 import { DEFAULT_MAX_MULTIPLE } from "@/lib/payments/metered-quote";
-import { TYPICAL_REVIEW, triPriceFromMicroUsd, type TokenUsage, type TriPrice } from "@/lib/sandbox/pricing";
+import { formatUnits, TYPICAL_REVIEW, triPriceFromMicroUsd, type TokenUsage, type TriPrice } from "@/lib/sandbox/pricing";
 
 export type ListingPrice = {
   inputPerMillionUsd: string;
@@ -52,4 +52,10 @@ export function listingPrice(
     typicalCall: triPriceFromMicroUsd(cost),
     maxPerCall: triPriceFromMicroUsd(cost * BigInt(DEFAULT_MAX_MULTIPLE)),
   };
+}
+
+/** Keep the original integer through display, including sub-0.0001 SOL rates. */
+export function perCallSolLabel(lamports: bigint | string | number): string {
+  const units = BigInt(lamports);
+  return units === BigInt(0) ? "free" : `◎ ${formatUnits(units, 9)} SOL/call`;
 }
