@@ -4,6 +4,8 @@ import { sandboxSolFee, settleSandboxCall } from "@/lib/sandbox/pricing";
 
 test("directory and detail labels preserve every lamport", () => {
   expect(perCallSolLabel(0)).toBe("free");
+  expect(perCallSolLabel(1_000_000)).toBe("◎ 0.0010 SOL/call");
+  expect(perCallSolLabel(1_000_000_000)).toBe("◎ 1.0000 SOL/call");
   expect(perCallSolLabel(1)).toBe("◎ 0.000000001 SOL/call");
   expect(perCallSolLabel("10000")).toBe("◎ 0.00001 SOL/call");
   expect(perCallSolLabel(49999)).toBe("◎ 0.000049999 SOL/call");

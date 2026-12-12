@@ -25,13 +25,13 @@ function listing(wallet: string, displayName: string, pricing: { inputPerMillion
   };
 }
 
-async function stubDirectory(page: Page) {
+async function stubDirectory(page: Page, rate = "1000000") {
   await page.route("**/api/registry", (route) =>
     route.fulfill({
       json: {
         listings: [
           listing("PerTokenWallet1111111111111111111111111111", "Atlas Review", { inputPerMillionUsd: 5, outputPerMillionUsd: 25 }, "0"),
-          listing("PerCallWallet22222222222222222222222222222", "Legacy Endpoint", {}, "1000000"),
+          listing("PerCallWallet22222222222222222222222222222", "Legacy Endpoint", {}, rate),
         ],
       },
     }),
@@ -65,5 +65,15 @@ test.describe("/agents prices (#908)", () => {
     await expect(legacy).toBeVisible({ timeout: 30_000 });
     await expect(legacy.getByTestId("specialist-card-price")).toHaveCount(0);
     await expect(legacy).toContainText("0.0010 SOL/call");
+  });
+
+  test("a small paid rate stays visible on the mobile card and detail page", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await stubDirectory(page, "10000");
+    await page.goto("/agents");
+    const card = page.getByTestId("agent-card").filter({ hasText: "Legacy Endpoint" });
+    await expect(card).toContainText("0.00001 SOL/call", { timeout: 30_000 });
+    await page.goto("/agents/PerCallWallet22222222222222222222222222222");
+    await expect(page.getByText("◎ 0.00001 SOL/call", { exact: true })).toBeVisible({ timeout: 30_000 });
   });
 });

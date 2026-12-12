@@ -57,5 +57,7 @@ export function listingPrice(
 /** Keep the original integer through display, including sub-0.0001 SOL rates. */
 export function perCallSolLabel(lamports: bigint | string | number): string {
   const units = BigInt(lamports);
-  return units === BigInt(0) ? "free" : `◎ ${formatUnits(units, 9)} SOL/call`;
+  if (units === BigInt(0)) return "free";
+  const [whole, fraction = ""] = formatUnits(units, 9).split(".");
+  return `◎ ${whole}.${fraction.padEnd(4, "0")} SOL/call`;
 }
