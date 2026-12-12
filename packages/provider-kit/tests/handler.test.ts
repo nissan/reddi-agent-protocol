@@ -32,11 +32,12 @@ const upstreamWithUsage = (prompt: number, completion: number): Upstream & { cal
   return u;
 };
 
-function setup(options: { chain?: FakeChain; upstream?: Upstream; replayStore?: NonceReplayStore; pendingSettles?: MemoryPendingSettleStore; systemPrompt?: string; file?: Partial<ProviderConfigFile>; env?: Record<string, string> } = {}) {
+function setup(options: { heldAnswers?: import("../src/state.js").HeldAnswerStore; chain?: FakeChain; upstream?: Upstream; replayStore?: NonceReplayStore; pendingSettles?: MemoryPendingSettleStore; systemPrompt?: string; file?: Partial<ProviderConfigFile>; env?: Record<string, string> } = {}) {
   const chain = options.chain ?? fakeChain();
   const events: Record<string, unknown>[] = [];
   const handler = createProviderHandler(config({ ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}), ...options.file }, options.env), {
     chain,
+    heldAnswers: options.heldAnswers,
     upstream: options.upstream ?? upstreamWithUsage(120, 333),
     replayStore: options.replayStore ?? new MemoryNonceReplayStore(),
     ...(options.pendingSettles ? { pendingSettles: options.pendingSettles } : {}),
@@ -656,4 +657,27 @@ test("a web-searching provider's quote and least lock count its searches' result
   // The same request to a provider without search has the plain floor.
   const plain = ((await (await setup().call()).json()) as { metered: { minimumLockBaseUnits: string } }).metered;
   assert.equal(plain.minimumLockBaseUnits, "8724");
+});
+
+test("an unretained answer reports uncertain payment and reconciles without new work", async () => {
+  const chain = fakeChain();
+  chain.failSend = chain.statusUnknown = true;
+  const upstream = upstreamWithUsage(120, 333);
+  const { call, events } = setup({ chain, upstream, pendingSettles: new MemoryPendingSettleStore(), heldAnswers: {
+    async hold() { throw new Error("offline"); },
+    async get() { return undefined; },
+    async drop() {},
+    async expire() {},
+  } });
+  const first = await call(BODY, { "x402-payment": paymentHeader() });
+  assert.equal(first.status, 503);
+  const body = await first.json();
+  assert.deepEqual([body.error.code, body.charged, body.settleSignature], ["answer_not_held", "unknown", SETTLE_SIGNATURE]);
+  assert.ok(events.some((e) => e.event === "answer_not_held" && e.alert));
+  chain.failSend = chain.statusUnknown = false;
+  chain.landed.add(SETTLE_SIGNATURE);
+  const retry = await call(BODY, { "x402-payment": paymentHeader() });
+  assert.equal(retry.status, 410);
+  assert.equal(upstream.calls, 1);
+  assert.equal(chain.signed.size, 1);
 });
