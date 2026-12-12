@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
@@ -209,3 +209,51 @@ test("prepare_x402_specialist_call rejects missing gates and non-allowlisted end
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const mode of ["http", "body", "concurrent", "unknown", "proof"]) {
+  test("x402 payment survives " + mode + " without a second submission", async () => {
+    const { dir, path } = walletFile();
+    try {
+      const config = loadConfig({
+        HOME: dir, REDDI_RAP_MCP_MODE: "devnet", RAP_MCP_DEVNET_PROOF_APPROVED: "1",
+        RAP_MCP_ALLOW_SPECIALIST_INVOKE: "1", RAP_MCP_DEVNET_WALLET_KEYPAIR: path,
+        RAP_MCP_DEVNET_USDC_MINT: usdcMint, RAP_MCP_SPECIALIST_ENDPOINT_ALLOWLIST: endpoint,
+        RAP_MCP_DEVNET_MAX_USDC_MICRO_UNITS: "150000",
+      });
+      const client = fakeClient({ allowSubmit: true });
+      let submissions = 0;
+      const submit = client.submitUsdcTransfer;
+      const originalWallet = readFileSync(path);
+      client.submitUsdcTransfer = async input => {
+        submissions++;
+        if (mode === "unknown") throw new Error("unknown outcome");
+        if (mode === "proof") rmSync(path);
+        return submit(input);
+      };
+      let paid = 0;
+      const fetch: FetchLike = async (_, init) => {
+        if (!init.headers["x402-payment"]) return { status: 402, headers: { get: () => header() }, text: async () => "" };
+        paid++;
+        return { status: mode === "http" && paid === 1 ? 503 : 200, headers: { get: () => null }, async text() {
+          if (mode === "body" && paid === 1) throw new Error("lost body");
+          return "ok";
+        } };
+      };
+      const run = (task = "a") => executeX402SpecialistCall({
+        endpoint, body: { task }, idempotencyKey: "idem", maxUsdcMicroUnits: 150000,
+        approvalPhrase: "EXECUTE_DEVNET_X402_SPECIALIST_CALL",
+      }, config, new BridgeStore(dir), { client, fetch });
+      if (mode === "concurrent") {
+        const results = await Promise.allSettled([run(), run()]);
+        assert.ok(results.some(r => r.status === "fulfilled"));
+      } else {
+        await assert.rejects(run(), /503|lost body|unknown outcome|wallet_keypair_unavailable/);
+        if (mode === "proof") writeFileSync(path, originalWallet);
+      }
+      await assert.rejects(run("changed"), /conflict/);
+      if (mode === "unknown") await assert.rejects(run(), /reconciliation_required/);
+      else assert.equal((await run()).paymentReceipt.signature, "fake-devnet-usdc-signature");
+      assert.equal(submissions, 1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}

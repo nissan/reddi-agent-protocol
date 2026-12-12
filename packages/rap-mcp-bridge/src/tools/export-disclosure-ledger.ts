@@ -2,8 +2,9 @@ import type { BridgeStore } from "../store.js";
 import { sha256Json } from "../hash.js";
 
 export function exportDisclosureLedger(args: { quoteIds: string[]; x402ReceiptIds?: string[] }, store: BridgeStore) {
-  const quotes = store.listQuotes(args.quoteIds);
-  const x402Receipts = store.listX402SpecialistReceipts(args.x402ReceiptIds ?? []);
+  const recent = !args.quoteIds.length && !args.x402ReceiptIds?.length;
+  const quotes = recent || args.quoteIds.length ? store.listQuotes(args.quoteIds) : [];
+  const x402Receipts = recent || args.x402ReceiptIds?.length ? store.listX402SpecialistReceipts(args.x402ReceiptIds ?? []) : [];
   return {
     schemaVersion: "reddi.downstream-disclosure-ledger.v1",
     generatedAt: new Date().toISOString(),

@@ -29,7 +29,7 @@ export function requestQuote(args: RequestQuoteArgs, store: BridgeStore): ReddiQ
     taskTypeHint: args.taskTypeHint,
     payloadClass: args.payloadClass,
   });
-  const requestHash = sha256Json({
+  const request = {
     taskSummary: args.taskSummary,
     taskTypeHint: args.taskTypeHint,
     specialistWallet: args.specialistWallet,
@@ -39,7 +39,7 @@ export function requestQuote(args: RequestQuoteArgs, store: BridgeStore): ReddiQ
     network: args.network.toLowerCase(),
     payloadClass: args.payloadClass,
     evidenceRefs: [...args.evidenceRefs].sort(),
-  });
+  };
   const quote: ReddiQuote = {
     schemaVersion: "reddi.quote.v1",
     quoteId: `quote_${randomUUID()}`,
@@ -64,5 +64,5 @@ export function requestQuote(args: RequestQuoteArgs, store: BridgeStore): ReddiQ
     },
     termsHash: sha256Json(normalizedTerms),
   };
-  return store.upsertQuote(quote, args.idempotencyKey, requestHash);
+  return store.upsertQuote(quote, args.idempotencyKey, sha256Json(request), request);
 }

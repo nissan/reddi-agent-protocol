@@ -1,3 +1,5 @@
+import { Keypair, type PublicKey, type Connection } from "@solana/web3.js";
+import { writeFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -126,3 +128,53 @@ test("devnet receipt idempotency maps to exact receipt and blocks duplicate quot
     cleanup();
   }
 });
+
+for (const failure of ["fee", "balance", "none"]) {
+  test("SOL restart and concurrent quote execution after " + failure, async () => {
+    const { dir, store, cleanup } = tempStore();
+    try {
+      const quote = requestQuote({ taskSummary: "test", capability: "research", amount: "0.00005", currency: "SOL", network: "solana-devnet", payloadClass: "prompt_summary", evidenceRefs: [] }, store);
+      const path = join(dir, "wallet.json");
+      writeFileSync(path, JSON.stringify([...Keypair.generate().secretKey]));
+      const config = loadConfig({ HOME: dir, REDDI_RAP_MCP_MODE: "devnet", RAP_MCP_DEVNET_PROOF_APPROVED: "1", RAP_MCP_DEVNET_FUNDER_KEYPAIR: path });
+      const sent: number[] = [];
+      const balances = new Map<string, number>();
+      let interrupt = failure === "balance";
+      const connection = {
+        async getBalance(key: PublicKey) {
+          if (sent.length === 5 && interrupt) {
+            interrupt = false;
+            throw new Error("read interrupted");
+          }
+          return balances.get(key.toBase58()) ?? 0;
+        },
+      } as Connection;
+      const send = async (_: Connection, from: Keypair, to: PublicKey, amount: number) => {
+        sent.push(amount);
+        if (amount === 25 && failure === "fee") throw new Error("fee unknown");
+        balances.set(to.toBase58(), (balances.get(to.toBase58()) ?? 0) + amount);
+        balances.set(from.publicKey.toBase58(), (balances.get(from.publicKey.toBase58()) ?? 0) - amount);
+        return "sig-" + sent.length;
+      };
+      const run = (idempotencyKey = "same") => executeDevnetPayment({
+        quoteId: quote.quoteId, idempotencyKey, maxTotalDebitLamports: 3_200_000, approvalPhrase: "EXECUTE_DEVNET_RAP_PAYMENT",
+      }, config, new BridgeStore(dir), { connection, send });
+      if (failure === "fee") {
+        await assert.rejects(run(), /fee unknown/);
+        await assert.rejects(run(), /reconciliation_required/);
+      } else {
+        if (failure === "balance") await assert.rejects(run(), /read interrupted/);
+        else {
+          const attempts = await Promise.allSettled([run(), run(), run("other")]);
+          assert.ok(attempts.some(a => a.status === "fulfilled"));
+        }
+        const receipt = await run();
+        assert.equal(receipt.verification.devnetPaymentSemantics, "pass");
+        assert.equal((await run()).receiptId, receipt.receiptId);
+        assert.equal(store.listDevnetReceipts(quote.quoteId).length, 1);
+      }
+      await assert.rejects(run("other"), /conflict|already_paid/);
+      assert.deepEqual(sent, [1070025, 1000000, 1000000, 50000, 25]);
+    } finally { cleanup(); }
+  });
+}

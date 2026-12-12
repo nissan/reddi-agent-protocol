@@ -53,7 +53,7 @@ export function createServer(env: NodeJS.ProcessEnv = process.env) {
   }, async (args) => jsonContent(verifyReceipt(args, store)));
 
   server.registerTool("reddi.export_disclosure_ledger", {
-    description: "Export a safe public disclosure ledger for bridge-generated quote plans.",
+    description: "Export selected quotes and specialist receipts. With both selections empty, return the latest ten of each.",
     inputSchema: exportDisclosureLedgerInputSchema,
   }, async (args) => jsonContent(exportDisclosureLedger(args, store)));
 
