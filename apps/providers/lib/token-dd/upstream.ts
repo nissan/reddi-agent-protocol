@@ -118,16 +118,21 @@ interface ModelCall {
   text: string;
   inputTokens: number;
   outputTokens: number;
+  /** The model stopped at its output limit, so the text is cut short. */
+  cutOff: boolean;
 }
+
+/** Said when a role's answer stopped at its output limit. A model that reasons before it writes spends that limit on the reasoning too. */
+const CUT_OFF = "the answer was cut off at its output limit: allow more output tokens (max_tokens) and send the mint again";
 
 /** The text and usage of one completion. A missing usage report is estimated from the text, so work is never free by omission. */
 function readCompletion(body: Record<string, unknown>, sent: string): ModelCall {
-  const choices = body.choices as Array<{ message?: { content?: unknown } }> | undefined;
+  const choices = body.choices as Array<{ message?: { content?: unknown }; finish_reason?: unknown }> | undefined;
   const content = choices?.[0]?.message?.content;
   const text = typeof content === "string" ? content : "";
   const usage = body.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
   const count = (v: unknown, fallback: number) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : fallback);
-  return { text, inputTokens: count(usage?.prompt_tokens, Math.ceil(sent.length / 4)), outputTokens: count(usage?.completion_tokens, Math.ceil(text.length / 4)) };
+  return { text, inputTokens: count(usage?.prompt_tokens, Math.ceil(sent.length / 4)), outputTokens: count(usage?.completion_tokens, Math.ceil(text.length / 4)), cutOff: choices?.[0]?.finish_reason === "length" };
 }
 
 export interface Section {
@@ -227,7 +232,7 @@ export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOption
           try {
             const call = await ask(role, packMessage(evidence.asset, pack));
             const findings = parseFindings(call.text);
-            if (!findings) return { role, findings: [], unavailable: "the specialist's answer was not valid findings" };
+            if (!findings) return { role, findings: [], unavailable: call.cutOff ? CUT_OFF : "the specialist's answer was not valid findings" };
             return { role, findings: checkFindings(findings, [pack], read.mint) };
           } catch (error) {
             return { role, findings: [], unavailable: error instanceof UpstreamError ? error.message : "the specialist could not be reached" };
@@ -252,7 +257,7 @@ export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOption
             }),
           );
           const parsed = parseSummary(call.text);
-          summary = parsed ? checkSummary(parsed, passed, packs) : { status: "unavailable", reason: "the composer's answer was not a valid summary" };
+          summary = parsed ? checkSummary(parsed, passed, packs) : { status: "unavailable", reason: call.cutOff ? CUT_OFF : "the composer's answer was not a valid summary" };
         } catch (error) {
           summary = { status: "unavailable", reason: error instanceof UpstreamError ? error.message : "the composer could not be reached" };
         }

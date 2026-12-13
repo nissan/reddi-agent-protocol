@@ -170,6 +170,20 @@ test("a statement whose number does not match its evidence is withheld, and so i
   assert.match(text, /Withheld \(1\)/);
 });
 
+test("a specialist cut off at its output limit says so, so the buyer knows to allow more output", async () => {
+  // A model that reasons before it writes can spend its whole share of max_tokens and stop mid-JSON (first devnet run, 13 Dec 2026).
+  const base = model(GOOD);
+  const cut: Upstream = {
+    async createChatCompletion(request) {
+      if (request.messages[0]!.content !== PROMPTS.liquidity) return base.createChatCompletion(request);
+      return { choices: [{ message: { role: "assistant", content: '{"findings": [{"text": "The deepest pool' }, finish_reason: "length" }], usage: { prompt_tokens: 100, completion_tokens: request.max_tokens } };
+    },
+  };
+  const text = contentOf(await ask(createTokenDueDiligenceUpstream({ model: cut, prompts: PROMPTS, sources: sources() }), MINT));
+  assert.match(text, /## Liquidity\n\nNot available: the answer was cut off at its output limit: allow more output tokens \(max_tokens\) and send the mint again\./);
+  assert.match(text, /The price is \$0\.4221/);
+});
+
 test("a specialist that fails leaves its section marked not available; the rest of the brief still stands", async () => {
   const upstream = createTokenDueDiligenceUpstream({ model: model({ ...GOOD, liquidity: "I cannot answer in JSON.", safety: new UpstreamError("the model answered with status 429", 429) }), prompts: PROMPTS, sources: sources() });
   const body = await ask(upstream, MINT);
