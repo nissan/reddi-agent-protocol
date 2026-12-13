@@ -123,7 +123,8 @@ describe("rap-call", () => {
   it("S3: a closed Budget stops with exit 2", async () => {
     const r = await run(["call", "closed", "x"], { RAP_CONFIG_DIR: configDir() });
     expect(r.code).toBe(2);
-    expect(r.out).toMatch(/Do not retry in a loop/);
+    expect(r.out).toMatch(/Do not run this call again/);
+    expect(r.out).toMatch(/open a new one/);
   });
 
   it("S4: charged unknown says not to retry, exit 4", async () => {
