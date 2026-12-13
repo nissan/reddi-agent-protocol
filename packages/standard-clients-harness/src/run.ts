@@ -36,6 +36,8 @@ export interface RowResult {
 
 export interface RunTarget {
   origin: string;
+  /** Where the provider lives under that origin, for providers served under a path ("/name"). Default: the root. */
+  basePath?: string;
   context: ClientContext;
   offline: boolean;
 }
@@ -45,7 +47,7 @@ const PROOF_HEADERS = ["payment-response", "x-payment-response", "payment-receip
 
 /** Replaces what differs between runs (the port, the payer) so a recorded line can be compared. */
 function steady(text: string, target: RunTarget): string {
-  return text.split(target.origin).join("<provider>").split(target.context.signer.address).join("<payer>").split(target.context.rpcUrl).join("<rpc>").replace(/\s+/g, " ").trim().slice(0, 300);
+  return text.split(`${target.origin}${target.basePath ?? ""}`).join("<provider>").split(target.origin).join("<provider>").split(target.context.signer.address).join("<payer>").split(target.context.rpcUrl).join("<rpc>").replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 export async function runRow(row: ClientRow, target: RunTarget): Promise<RowResult> {
@@ -54,7 +56,7 @@ export async function runRow(row: ClientRow, target: RunTarget): Promise<RowResu
   let finalStatus: number | undefined;
   try {
     const pay = await row.build(target.context);
-    const response = await pay(`${target.origin}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: CALL_BODY });
+    const response = await pay(`${target.origin}${target.basePath ?? ""}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: CALL_BODY });
     finalStatus = response.status;
     clientSaid = `returned HTTP ${response.status}`;
     await response.arrayBuffer();

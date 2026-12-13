@@ -28,16 +28,18 @@ const manual = MANUAL_ROWS.map((row) => ({ id: row.id, outcome: "Not run", note:
 
 if (url) {
   const origin = new URL(url).origin;
+  // RAP's own providers are served under a path each: https://host/<name>.
+  const basePath = new URL(url).pathname.replace(/\/+$/, "");
   if (/mainnet/i.test(flag("--rpc") ?? "")) throw new Error("This harness is for devnet only.");
   // The provider says which network it is on; anything but devnet is refused before a client runs.
-  const about = (await (await fetch(`${origin}/.well-known/reddi-agent.json`)).json().catch(() => undefined)) as { network?: string } | undefined;
-  if (about?.network !== "solana-devnet") throw new Error(`This harness is for devnet only: ${origin} says its network is ${about?.network ?? "unknown"}.`);
+  const about = (await (await fetch(`${origin}${basePath}/.well-known/reddi-agent.json`)).json().catch(() => undefined)) as { network?: string } | undefined;
+  if (about?.network !== "solana-devnet") throw new Error(`This harness is for devnet only: ${origin}${basePath} says its network is ${about?.network ?? "unknown"}.`);
   const rpcUrl = flag("--rpc") ?? "https://api.devnet.solana.com";
   const keypair = flag("--keypair");
   // Without a keypair the payer is a new, empty wallet: enough to see whether a client understands the offer.
   const signer = keypair ? await createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(keypair, "utf8")) as number[])) : await newPayer();
-  const rows = await runAll({ origin, offline: false, context: { signer, rpcUrl, cluster: "devnet" } }, only);
-  const results: Results = { recordedOn: today, provider: origin, mode: "devnet", versions: installedVersions(), rows, manual };
+  const rows = await runAll({ origin, basePath, offline: false, context: { signer, rpcUrl, cluster: "devnet" } }, only);
+  const results: Results = { recordedOn: today, provider: `${origin}${basePath}`, mode: "devnet", versions: installedVersions(), rows, manual };
   process.stdout.write(renderMarkdown(results));
 } else {
   const provider = await startLocalProvider();

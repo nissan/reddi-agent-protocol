@@ -50,6 +50,7 @@ spot of the harness.
 
 ```sh
 npm run devnet -- --url https://<a devnet RAP provider> --rpc <devnet RPC url> --keypair <payer.json>
+# a provider served under a path: --url https://<host>/<name>
 ```
 
 - Devnet only. The command reads the provider's `/.well-known/reddi-agent.json` and stops unless it
