@@ -294,7 +294,8 @@ function authorizationOfRecord(record: SpenderRecord): RelayAuthorization | unde
 export function recordAuthorizationProblem(record: SpenderRecord): string | undefined {
   const a = authorizationOfRecord(record);
   if (!a) return "the record lacks the payer's signed terms";
-  if (record.network === "solana-mainnet-beta" && record.id !== recordIdFor(a.network, a.budget)) return "the record's id is not the one its signed Budget gives";
+  // QR records (#1375) have always had derived ids, so they are held to it on every network.
+  if ((record.network === "solana-mainnet-beta" || record.authorization!.kind === "commitment") && record.id !== recordIdFor(a.network, a.budget)) return "the record's id is not the one its signed Budget gives";
   if (record.status !== "pending" && (record.mint ?? null) !== a.terms.mint) return "the record's token is not the signed one";
   if (record.authorization!.kind === "commitment") {
     // Devnet only until the QR path's security review passes (#1375): the payer's wallet never shows
@@ -344,7 +345,7 @@ export function budgetTermsProblem(a: Pick<RelayAuthorization, "network" | "term
  * record. `agentSecret` is returned once: the agent presents it to have a
  * reserve or waive approved.
  */
-export async function createSpender(
+export async function createSpender<S extends string | undefined = string>(
   input: RelayAuthorization & {
     /**
      * The payer's Ed25519 signature over `relayAuthorizationMessage`, or
@@ -355,12 +356,16 @@ export async function createSpender(
     signature: string | { commitment: true };
     /** The Budget's 16-byte nonce (hex): the Budget must be the payer's own address for it, so nobody can claim another payer's Budget first. */
     nonce: string;
-    /** The agent secret whose hash (`agentKeySha256`) the payer signed. */
-    agentSecret: string;
+    /**
+     * The agent secret whose hash (`agentKeySha256`) the payer signed. A QR
+     * record (`{ commitment: true }`) may leave it out: the server that makes
+     * it holds only the hash, and the page that showed the QR holds the key.
+     */
+    agentSecret: S;
     programId: PublicKey;
   },
   deps: CustodyDeps,
-): Promise<{ ok: true; record: SpenderRecord; agentSecret: string } | CustodyFailure> {
+): Promise<{ ok: true; record: SpenderRecord; agentSecret: S } | CustodyFailure> {
   if (!deps.signer) return refuse("custody_not_configured", "Budget spending is not set up: BUDGET_SPENDER_KMS_ISSUER_ID or BUDGET_SPENDER_P256_PUBLIC_KEY is missing.");
   if (!BASE58.test(input.payer)) return refuse("invalid_payer", "The payer is not a Solana address.");
   if (!BASE58.test(input.budget)) return refuse("invalid_budget", "The Budget is not a Solana address.");
@@ -388,13 +393,15 @@ export async function createSpender(
   if (!Number.isInteger(input.issuedAt) || input.issuedAt < nowS - AUTHORIZATION_MAX_AGE_SECONDS || input.issuedAt > nowS + AUTHORIZATION_MAX_AHEAD_SECONDS) {
     return refuse("authorization_expired", "The payer's authorization is too old (or dated ahead): sign it again.");
   }
-  if (typeof input.agentSecret !== "string" || !AGENT_SECRET.test(input.agentSecret) || sha256Hex(input.agentSecret) !== input.agentKeySha256) {
+  const commitment = typeof input.signature === "object" && input.signature !== null && input.signature.commitment === true;
+  const hashOnly = commitment && input.agentSecret === undefined && typeof input.agentKeySha256 === "string" && /^[0-9a-f]{64}$/.test(input.agentKeySha256);
+  if (!hashOnly && (typeof input.agentSecret !== "string" || !AGENT_SECRET.test(input.agentSecret) || sha256Hex(input.agentSecret) !== input.agentKeySha256)) {
     return refuse("invalid_agent_key", "The agent key does not match the one the payer signed for.");
   }
   if (!input.terms) return refuse("terms_required", "The payer's authorization must name the Budget's terms.");
   const contact = { ...(input.contact.email ? { email: input.contact.email } : {}), ...(input.contact.webhook ? { webhook: input.contact.webhook } : {}) };
   let authorization: NonNullable<SpenderRecord["authorization"]>;
-  if (typeof input.signature === "object" && input.signature !== null && input.signature.commitment === true) {
+  if (commitment) {
     if (input.network !== "solana-devnet") return refuse("not_the_payer", "A Budget bought by QR is not offered on this network yet.");
     // The nonce was checked to give this Budget above; it must also be the one these terms give.
     if (commitmentProblem({ ...input, providers, contact })) return refuse("budget_mismatch", "The Budget's address does not commit to these terms.");
@@ -413,7 +420,6 @@ export async function createSpender(
     }
     authorization = { issuedAt: input.issuedAt, signature: Buffer.from(signature).toString("base64") };
   }
-  const agentSecret = input.agentSecret;
   const record: SpenderRecord = {
     id: recordIdFor(input.network, input.budget),
     spender: (await p256SpenderAddress(deps.signer.publicKey)).toBase58(),
@@ -438,7 +444,7 @@ export async function createSpender(
       spenderMayWaive: input.terms.spenderMayWaive,
     },
     authorization,
-    agentSecretSha256: sha256Hex(agentSecret),
+    agentSecretSha256: input.agentSecret === undefined ? input.agentKeySha256 : sha256Hex(input.agentSecret),
     seen: {},
     version: 1,
     createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
@@ -449,7 +455,7 @@ export async function createSpender(
       ? refuse("budget_taken", "The relay already holds a record for that Budget.")
       : refuse("store_unavailable", "The Budget record could not be stored. Nothing was made; try again.");
   }
-  return { ok: true, record, agentSecret };
+  return { ok: true, record, agentSecret: input.agentSecret };
 }
 
 const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");

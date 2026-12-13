@@ -1,4 +1,4 @@
-import { budgetQrEnabled, buildBudgetQrTransaction } from "@/lib/budget/qr";
+import { budgetQrEnabled, buildBudgetQrTransaction, openBudgetQrTicket } from "@/lib/budget/qr";
 import { ensureListedProviders } from "@/lib/budget/listed-runtime";
 import { openBudgetRoom } from "@/lib/budget/open-limits";
 import { BUDGET_NETWORK, BUDGET_PROGRAM_ID, budgetChain, budgetCounter, budgetCustodyDeps, budgetGate, chainUnavailableMessage } from "@/lib/budget/runtime";
@@ -32,15 +32,20 @@ export async function POST(request: Request) {
   if (!deps) return tryError(503, "custody_not_configured", "Budgets are not switched on for this server yet.", SOLANA_PAY_CORS);
   const secret = secretOrResponse(SOLANA_PAY_CORS);
   if (!secret.ok) return secret.response;
+  const token = new URL(request.url).searchParams.get("t");
+  // The ticket first, so a junk link costs nothing but the client's own in-memory allowance.
+  const ticket = openBudgetQrTicket(token, secret.secret, BUDGET_NETWORK, BUDGET_PROGRAM_ID);
+  if (!ticket) return tryError(410, "qr_expired", "This QR has ended or is not one of ours. Make a fresh one on the page.", SOLANA_PAY_CORS);
   try {
     const chain = budgetChain();
-    const gated = await budgetGate(request, "start", { chain, payer: body.account, headers: SOLANA_PAY_CORS });
+    // Never counted against the wallet named in the body: anyone can post any wallet's address here.
+    const gated = await budgetGate(request, "qr_pay", { chain, key: ticket.id, headers: SOLANA_PAY_CORS });
     if (gated) return gated;
     const full = await openBudgetRoom({ store: deps.store, network: BUDGET_NETWORK, payer: body.account });
     if (full) return tryError(full.status, full.code, full.message, SOLANA_PAY_CORS);
     await ensureListedProviders();
     const built = await buildBudgetQrTransaction(
-      { token: new URL(request.url).searchParams.get("t"), account: body.account, programId: BUDGET_PROGRAM_ID, secret: secret.secret, blockhash: () => chain.latestBlockhash(), counter: budgetCounter() },
+      { token, account: body.account, programId: BUDGET_PROGRAM_ID, secret: secret.secret, blockhash: () => chain.latestBlockhash(), counter: budgetCounter() },
       deps,
     );
     if (!built.ok) return tryError(built.status, built.code, built.message, SOLANA_PAY_CORS);

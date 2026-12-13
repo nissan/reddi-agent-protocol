@@ -11,8 +11,9 @@
  *
  * 1. `prepareBudgetQr` (the desktop page): checks the terms, seals them in an
  *    encrypted ticket and answers with the agent secret (for that page only)
- *    and the `solana:` link the QR shows. The ticket holds no secret: the
- *    agent secret is derived from the ticket id under the server's secret.
+ *    and the `solana:` link the QR shows. The agent secret is random and goes
+ *    to that page alone; the ticket holds only its SHA-256, so neither the
+ *    link nor the server's secret can give the key back.
  * 2. `buildBudgetQrTransaction` (the wallet's POST): the payer is the wallet
  *    that asks. Builds the terms for that payer, claims the ticket for it (one
  *    wallet per QR; the same wallet asking again gets the same Budget), stores
@@ -20,16 +21,18 @@
  *    the ticket's reference key read-only after the program's own accounts
  *    (the program ignores extra accounts) and carries a display-only memo.
  * 3. `findBudgetQr` (the desktop page polls): finds the transaction by the
- *    reference and answers the record id. The page then activates it as on
+ *    reference, rebuilds the Budget's address from its fee payer and the
+ *    ticket's terms, and answers the record id only once that Budget exists
+ *    on chain under RAP's program. The page then activates it as on
  *    the connect-wallet path and shows the key once.
  *
  * Devnet only, behind `BUDGET_QR=on`, until the security review and Nissan's
  * go for mainnet.
  */
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "crypto";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "crypto";
 import { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { openBudgetInstruction, p256SpenderAddress } from "@redditech/x402-solana/budget";
-import { budgetCommitmentNonce, createSpender, recordIdFor, type CustodyDeps } from "./custody";
+import { budgetCommitmentNonce, createSpender, newAgentSecret, recordIdFor, type CustodyDeps } from "./custody";
 import { emailConfirmRequired } from "./email-confirm";
 import { budgetMintFor, budgetNetwork, type BudgetNetwork } from "./network";
 import { associatedTokenAddress, authorizationOf, BUDGET_DISPUTE_SLOTS, BUDGET_JUDGE_SLOTS, checkTerms, formatBase, withPriority, type BudgetFailure, type BudgetTokenName, type CheckedTerms } from "./page";
@@ -65,9 +68,11 @@ export function budgetQrEnabled(network: BudgetNetwork, env: Env = process.env):
 }
 
 export type BudgetQrTicket = {
-  v: 1;
-  /** Random, 32 hex characters. Names the agent secret and the one-wallet claim. */
+  v: 2;
+  /** Random, 32 hex characters. Names the one-wallet claim. */
   id: string;
+  /** SHA-256 (hex) of the agent secret, which only the page that asked for the QR was told. */
+  agentKeySha256: string;
   token: BudgetTokenName;
   total: string;
   providerIds: string[];
@@ -86,15 +91,20 @@ function ticketKey(secret: Buffer): Buffer {
   return createHmac("sha256", secret).update("reddi-budget-qr-ticket-key/1").digest();
 }
 
+/** Binds a ticket to one network and program: a server with the same secret elsewhere cannot open it. */
+function ticketAad(network: BudgetNetwork, programId: PublicKey): Buffer {
+  return Buffer.from(`reddi-budget-qr/2|${network}|${programId.toBase58()}`);
+}
+
 /**
  * Seals a ticket with AES-256-GCM. Encrypted, not only signed: the link goes
  * to the wallet's servers and to anyone who sees the screen, and it holds the
  * alert email.
  */
-export function sealBudgetQrTicket(ticket: BudgetQrTicket, secret: Buffer): string {
+export function sealBudgetQrTicket(ticket: BudgetQrTicket, secret: Buffer, network: BudgetNetwork, programId: PublicKey): string {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", ticketKey(secret), iv);
-  cipher.setAAD(Buffer.from("reddi-budget-qr/1"));
+  cipher.setAAD(ticketAad(network, programId));
   const body = Buffer.concat([cipher.update(JSON.stringify(ticket), "utf8"), cipher.final()]);
   return Buffer.concat([iv, body, cipher.getAuthTag()]).toString("base64url");
 }
@@ -103,36 +113,44 @@ const HEX32 = /^[0-9a-f]{32}$/;
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 /** The ticket, when the token is one this server sealed and it has not ended `graceSeconds` ago. */
-export function openBudgetQrTicket(token: unknown, secret: Buffer, nowMs: number = Date.now(), graceSeconds = 0): BudgetQrTicket | undefined {
+export function openBudgetQrTicket(
+  token: unknown,
+  secret: Buffer,
+  network: BudgetNetwork,
+  programId: PublicKey,
+  nowMs: number = Date.now(),
+  graceSeconds = 0,
+): BudgetQrTicket | undefined {
   if (typeof token !== "string" || token.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(token)) return undefined;
   const raw = Buffer.from(token, "base64url");
   if (raw.length < 12 + 16 + 2) return undefined;
   let t: Partial<BudgetQrTicket>;
   try {
     const decipher = createDecipheriv("aes-256-gcm", ticketKey(secret), raw.subarray(0, 12));
-    decipher.setAAD(Buffer.from("reddi-budget-qr/1"));
+    decipher.setAAD(ticketAad(network, programId));
     decipher.setAuthTag(raw.subarray(raw.length - 16));
     t = JSON.parse(Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString("utf8")) as Partial<BudgetQrTicket>;
   } catch {
     return undefined;
   }
-  if (t.v !== 1 || typeof t.id !== "string" || !HEX32.test(t.id) || typeof t.reference !== "string" || !BASE58.test(t.reference)) return undefined;
+  if (t.v !== 2 || typeof t.id !== "string" || !HEX32.test(t.id) || typeof t.agentKeySha256 !== "string" || !/^[0-9a-f]{64}$/.test(t.agentKeySha256) || typeof t.reference !== "string" || !BASE58.test(t.reference)) return undefined;
   if (typeof t.exp !== "number" || !Number.isSafeInteger(t.exp) || (t.exp + graceSeconds) * 1000 <= nowMs) return undefined;
   if (typeof t.issuedAt !== "number" || !Number.isSafeInteger(t.issuedAt) || typeof t.openHours !== "number" || !Number.isSafeInteger(t.openHours)) return undefined;
   return t as BudgetQrTicket;
 }
 
 /**
- * The agent secret of a ticket: derived, never stored and never in the link.
- * Only the page that asked for the QR is told it, at prepare; the server
- * derives it again when the wallet asks, to make the record.
+ * The window of the one-wallet claim's counter. The durable counter counts in
+ * fixed windows that start at multiples of their length, so a claim whose QR
+ * lives across a window's start could be made twice. Of two lengths a second
+ * apart, whose starts lie hours apart for the next century and more, one
+ * always holds the QR's whole life (issue to end, plus the page's grace).
  */
-export function budgetQrAgentSecret(ticketId: string, secret: Buffer): string {
-  const bytes = createHmac("sha256", secret).update("reddi-budget-qr-agent/1|").update(ticketId, "utf8").digest();
-  return `rap_budget_${bytes.toString("base64url")}`;
+export function budgetQrClaimWindow(ticket: Pick<BudgetQrTicket, "issuedAt" | "exp">): number {
+  const end = ticket.exp + BUDGET_QR_FIND_GRACE_SECONDS;
+  for (const w of [86_400, 86_399]) if (Math.floor(ticket.issuedAt / w) === Math.floor(end / w)) return w;
+  return 86_398; // Unreachable while the starts of the two above lie further apart than a QR lives.
 }
-
-const sha256Hex = (value: string) => createHash("sha256").update(value).digest("hex");
 
 /** Any valid address stands in for the payer while the terms are checked before anyone scans. */
 const NO_PAYER_YET = "11111111111111111111111111111111";
@@ -147,9 +165,11 @@ export function prepareBudgetQr(
   if (emailConfirmRequired(budgetNetwork(env), env)) return fail(409, "qr_needs_wallet", "Here the alert email is confirmed for one wallet, so open the Budget with a connected wallet instead.");
   const checked = checkTerms({ ...input.body, payer: NO_PAYER_YET, nonce: undefined, emailProof: undefined }, input.programId, env);
   if ("ok" in checked) return checked;
+  const { agentSecret, agentKeySha256 } = newAgentSecret();
   const ticket: BudgetQrTicket = {
-    v: 1,
+    v: 2,
     id: randomBytes(16).toString("hex"),
+    agentKeySha256,
     token: checked.token,
     total: checked.total.toString(),
     providerIds: checked.providers.map((p) => p.id),
@@ -160,9 +180,9 @@ export function prepareBudgetQr(
     reference: Keypair.generate().publicKey.toBase58(),
     exp: Math.floor(nowMs / 1000) + BUDGET_QR_TICKET_SECONDS,
   };
-  const sealed = sealBudgetQrTicket(ticket, input.secret);
+  const sealed = sealBudgetQrTicket(ticket, input.secret, checked.network, input.programId);
   const payUrl = `${input.origin}${BUDGET_QR_PAY_PATH}?t=${sealed}`;
-  return { ok: true, ticket: sealed, agentSecret: budgetQrAgentSecret(ticket.id, input.secret), solanaPayUrl: `solana:${encodeURIComponent(payUrl)}`, reference: ticket.reference, expiresAt: ticket.exp };
+  return { ok: true, ticket: sealed, agentSecret, solanaPayUrl: `solana:${encodeURIComponent(payUrl)}`, reference: ticket.reference, expiresAt: ticket.exp };
 }
 
 /** The terms of a ticket for one payer, with the nonce that commits to them. */
@@ -209,7 +229,7 @@ export async function buildBudgetQrTransaction(
 ): Promise<{ ok: true; transaction: string; message: string; budget: string; id: string } | BudgetFailure> {
   const env = input.env ?? process.env;
   const nowMs = input.nowMs ?? Date.now();
-  const ticket = openBudgetQrTicket(input.token, input.secret, nowMs);
+  const ticket = openBudgetQrTicket(input.token, input.secret, budgetNetwork(env), input.programId, nowMs);
   if (!ticket) return fail(410, "qr_expired", "This QR has ended or is not one of ours. Make a fresh one on the page.");
   if (typeof input.account !== "string" || !BASE58.test(input.account)) return fail(400, "invalid_payer", "Send the wallet's account.");
   try {
@@ -218,30 +238,39 @@ export async function buildBudgetQrTransaction(
     return fail(400, "invalid_payer", "Send the wallet's account.");
   }
   if (!deps.signer) return fail(503, "custody_not_configured", "Budgets are not switched on for this server yet.");
-  const agentSecret = budgetQrAgentSecret(ticket.id, input.secret);
-  const terms = budgetQrTermsFor(ticket, input.account, input.programId, sha256Hex(agentSecret), env);
+  const terms = budgetQrTermsFor(ticket, input.account, input.programId, ticket.agentKeySha256, env);
   if ("ok" in terms) return terms;
   const { t, authorization } = terms;
   const id = recordIdFor(t.network, t.budget.toBase58());
 
-  let existing;
-  try {
-    existing = await deps.store.byId(id);
-  } catch {
-    return fail(503, "store_unavailable", "The Budget could not be looked up. Nothing was signed; try again.");
-  }
-  if (existing) {
-    // The same wallet asking again (wallets often fetch twice): the same Budget, while it is still to be opened.
-    if (existing.status !== "pending" || existing.payer !== input.account) return fail(409, "qr_used", "This QR has already opened a Budget. Make a fresh one on the page.");
+  const lookUp = async () => {
+    try {
+      return { ok: true as const, record: await deps.store.byId(id) };
+    } catch {
+      return { ok: false as const };
+    }
+  };
+  // The same wallet asking again (wallets often fetch twice): the same Budget, while it is still to be opened.
+  const sameWallet = (r: NonNullable<Awaited<ReturnType<typeof deps.store.byId>>>) => r.status === "pending" && r.payer === input.account;
+  const existing = await lookUp();
+  if (!existing.ok) return fail(503, "store_unavailable", "The Budget could not be looked up. Nothing was signed; try again.");
+  if (existing.record) {
+    if (!sameWallet(existing.record)) return fail(409, "qr_used", "This QR has already opened a Budget. Make a fresh one on the page.");
   } else {
     if (!input.counter) return fail(503, "qr_unavailable", "Phone purchases are paused for a moment. Nothing was signed; try again shortly.");
-    const wait = await input.counter(`${t.network}:qr-claim:${ticket.id}`, BUDGET_QR_TICKET_SECONDS + BUDGET_QR_FIND_GRACE_SECONDS, 1);
+    const wait = await input.counter(`${t.network}:qr-claim:${ticket.id}`, budgetQrClaimWindow(ticket), 1);
     if (wait === "unavailable") return fail(503, "qr_unavailable", "Phone purchases are paused for a moment. Nothing was signed; try again shortly.");
-    if (wait > 0) return fail(409, "qr_used", "Another wallet already scanned this QR. Make a fresh one on the page.");
-    const created = await createSpender({ ...authorization, signature: { commitment: true }, nonce: t.nonce.toString("hex"), agentSecret, programId: input.programId }, { ...deps, nowMs });
-    if (!created.ok) {
-      const status = created.code === "store_unavailable" || created.code === "custody_not_configured" || created.code === "alerts_not_configured" ? 503 : 400;
-      return fail(status, created.code, created.message);
+    if (wait > 0) {
+      // Claimed already: by this wallet's other request a moment ago (its record may be stored by now), or by another wallet.
+      const again = await lookUp();
+      if (!again.ok || !again.record || !sameWallet(again.record)) return fail(409, "qr_used", "This QR has already been used. Make a fresh one on the page.");
+    } else {
+      const created = await createSpender({ ...authorization, signature: { commitment: true }, nonce: t.nonce.toString("hex"), agentSecret: undefined, programId: input.programId }, { ...deps, nowMs });
+      if (!created.ok) {
+        const status = created.code === "store_unavailable" || created.code === "custody_not_configured" || created.code === "alerts_not_configured" ? 503 : 400;
+        // The claim is spent; the page offers a fresh QR.
+        return fail(status, created.code, `${created.message} Make a fresh QR on the page.`);
+      }
     }
   }
 
@@ -272,35 +301,43 @@ export async function buildBudgetQrTransaction(
   } catch {
     return fail(503, "chain_unavailable", "The chain could not be read. Nothing was signed; try again.");
   }
-  return { ok: true, transaction, message: `Open a ${formatBase(t.total, decimals)} ${t.token} Budget for your agent`, budget: t.budget.toBase58(), id };
+  return { ok: true, transaction, message: `Open a ${formatBase(t.total, decimals)} ${t.token} Budget for your agent. Its key goes to the page that showed this QR: approve only a QR you made yourself.`, budget: t.budget.toBase58(), id };
 }
 
 export type BudgetQrChain = {
   getSignaturesForAddress(address: PublicKey, options: { limit: number }, commitment: "confirmed"): Promise<readonly { signature: string; err: unknown }[]>;
   /** The fee payer (the first signer) of a landed transaction, or null. */
   feePayerOf(signature: string): Promise<string | null>;
+  /** The program that owns an account (base58), or null when there is no account. */
+  ownerOf(address: PublicKey): Promise<string | null>;
 };
+
+/** How many of the reference's newest transactions the page's lookup reads. */
+export const BUDGET_QR_FIND_SIGNATURES = 20;
 
 /**
  * Step 3, for the desktop page: the record of the Budget this QR opened, once
- * a transaction naming its reference has landed. The payer is read from that
- * transaction and the address rebuilt from the ticket's terms, so a
- * transaction someone else made with the reference finds nothing.
+ * a transaction naming its reference has landed. Anyone can land a
+ * transaction that names the reference, so each candidate's fee payer is only
+ * a guess: the address rebuilt from it and the ticket's terms must hold a
+ * Budget under RAP's program, which only that payer could have opened there.
  */
 export async function findBudgetQr(
   input: { token: unknown; programId: PublicKey; secret: Buffer; chain: BudgetQrChain; nowMs?: number; env?: Env },
 ): Promise<{ ok: true; state: "waiting" } | { ok: true; state: "found"; id: string; budget: string; payer: string } | BudgetFailure> {
   const env = input.env ?? process.env;
-  const ticket = openBudgetQrTicket(input.token, input.secret, input.nowMs ?? Date.now(), BUDGET_QR_FIND_GRACE_SECONDS);
+  const ticket = openBudgetQrTicket(input.token, input.secret, budgetNetwork(env), input.programId, input.nowMs ?? Date.now(), BUDGET_QR_FIND_GRACE_SECONDS);
   if (!ticket) return fail(410, "qr_expired", "This QR has ended. Make a fresh one.");
-  const agentKeySha256 = sha256Hex(budgetQrAgentSecret(ticket.id, input.secret));
-  const signatures = await input.chain.getSignaturesForAddress(new PublicKey(ticket.reference), { limit: 10 }, "confirmed");
+  const signatures = await input.chain.getSignaturesForAddress(new PublicKey(ticket.reference), { limit: BUDGET_QR_FIND_SIGNATURES }, "confirmed");
+  const tried = new Set<string>();
   for (const s of signatures) {
     if (s.err) continue;
     const payer = await input.chain.feePayerOf(s.signature);
-    if (!payer) continue;
-    const terms = budgetQrTermsFor(ticket, payer, input.programId, agentKeySha256, env);
+    if (!payer || tried.has(payer)) continue;
+    tried.add(payer);
+    const terms = budgetQrTermsFor(ticket, payer, input.programId, ticket.agentKeySha256, env);
     if ("ok" in terms) continue;
+    if ((await input.chain.ownerOf(terms.t.budget)) !== input.programId.toBase58()) continue;
     const budget = terms.t.budget.toBase58();
     return { ok: true, state: "found", id: recordIdFor(terms.t.network, budget), budget, payer };
   }

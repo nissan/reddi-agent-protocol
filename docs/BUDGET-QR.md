@@ -1,6 +1,6 @@
 # Buying a Budget with a phone QR (#1375)
 
-Status: devnet only, off by default. Mainnet waits for a security review of this path and the owner's go.
+Status: devnet only, off by default. The security review of 13 December 2026 (two independent reviewers plus the builder's own) found mainnet NO-GO until the design question below is settled; its bug findings are fixed here.
 
 ## What the person sees
 
@@ -20,9 +20,9 @@ The record is stored with `authorization.kind = "commitment"` and no signature. 
 
 | Step | Route | What happens |
 | --- | --- | --- |
-| 1 | `POST /api/budget/v1/qr/prepare` | Checks the terms; answers an AES-GCM sealed ticket, the `solana:` link and the agent secret (derived from the ticket id under `TRY_RELAY_SECRET`, never in the link). Nothing stored. |
-| 2 | `GET/POST /api/budget/v1/qr/pay?t=` | Solana Pay transaction request. The wallet's account is the payer. The first wallet claims the ticket (durable counter, fails closed); the same wallet asking again gets the same Budget; another wallet gets `qr_used`. Stores the pending record and answers the open with the ticket's reference key (read-only, after the program's accounts) and a display-only memo. |
-| 3 | `POST /api/budget/v1/qr/status` | The page polls; finds the transaction by reference, reads its fee payer and rebuilds the address from the ticket. The page then calls `/activate` as usual. |
+| 1 | `POST /api/budget/v1/qr/prepare` | Checks the terms; answers an AES-GCM sealed ticket (bound to the network and program), the `solana:` link and a random agent secret. The ticket holds only the secret's SHA-256, so neither the link nor `TRY_RELAY_SECRET` gives the key back. Nothing stored. |
+| 2 | `GET/POST /api/budget/v1/qr/pay?t=` | Solana Pay transaction request. The wallet's account is the payer. The ticket is checked before any durable rate limit is counted, and the route's limits (`qr_pay`) are per client, per ticket and global, never per the wallet named in the body. The first wallet claims the ticket (durable counter in a window that holds the QR's whole life, fails closed); the same wallet asking again gets the same Budget; another wallet gets `qr_used`. Stores the pending record and answers the open with the ticket's reference key (read-only, after the program's accounts) and a display-only memo. |
+| 3 | `POST /api/budget/v1/qr/status` | The page polls; finds the transactions by reference, reads each fee payer, rebuilds the address from the ticket and answers only when a Budget exists there under RAP's program (anyone can land a transaction naming the reference). The page then calls `/activate` as usual. |
 
 A QR lasts 8 minutes (under the 10-minute authorization age the record must meet).
 
@@ -32,9 +32,21 @@ A QR lasts 8 minutes (under the 10-minute authorization age the record must meet
 - Needs `TRY_RELAY_SECRET` and the Supabase counter (`budget_rate_hit`) the Budget routes already use.
 - Refused where the alert email must be confirmed (`BUDGET_REQUIRE_CONFIRMED_EMAIL=true`, and always on mainnet): that proof is per wallet, and the wallet is not known until the scan.
 
-## Points for the security review
+## Security review, 13 December 2026
 
-1. The payer's wallet shows the transaction (amount, program) and a memo, but not the alert address or the agent key hash as the signed message does. That is why mainnet is refused in both the app and the signer for now.
-2. Whoever shows the QR holds the agent key. A QR shown on another site with our link would give that site the key to a Budget the scanner pays for. It can pay only the providers the payer's transaction names, within the per-provider cap, and the payer can still close it early. The page tells people to scan only QRs on pages they opened.
-3. Anyone can post any wallet address to a QR link, which stores a pending record naming that wallet. Such records count toward the network total but not toward that wallet's own limit, and expire after an hour if never opened.
-4. A stranger who scans a person's QR first claims it; the person makes a fresh QR (denial of service only).
+The reports are kept privately. Verdict for mainnet: NO-GO.
+
+Open, a design decision for the owner (blocks mainnet):
+
+1. Whoever shows the QR holds the agent key and chooses the alert email. The payer's wallet shows RAP's real domain and the amount, and Phantom on Android did not show the memo. A page that shows a genuine RAP QR as payment for something else keeps the key and can spend the Budget on the providers it named, and the payer gets no alerts. Options: the paying wallet signs to claim the key; or judged, RAP-run providers only with a low cap and a confirmed alert email; or keep QR on devnet.
+2. Where the alert email must be confirmed (always on mainnet) the QR path is refused, because that proof is per wallet. A replacement must confirm the email before the QR is shown, without letting the page choose it unchecked.
+
+Fixed in this change:
+
+- One wallet per QR used a counter window that could turn over inside a QR's life (about 1 in 5 QRs could be claimed twice). The claim's window now always holds the whole life.
+- The page's lookup trusted any transaction naming the reference; it now requires the Budget to exist on chain at the rebuilt address.
+- Rate limits were counted against an unchecked wallet before the ticket was checked; pending QR records filled the network's open-Budget ceiling. Both fixed (`qr_pay` limits; pending QR records hold no slot).
+- The agent secret could be rebuilt from `TRY_RELAY_SECRET` and the ticket id; it is now random. Tickets are bound to network and program.
+- QR records are held to derived ids on every network; a claim taken by the same wallet's concurrent request no longer reports another wallet.
+
+Still to do before mainnet besides the decision: a dedicated per-network ticket secret instead of `TRY_RELAY_SECRET`; keep the key across a page reload while the open is awaited; route-level tests; re-check decimals and token program for any Token-2022 token.
