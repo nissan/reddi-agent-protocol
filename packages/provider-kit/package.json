@@ -54,13 +54,27 @@
   },
   "devDependencies": {
     "@noble/curves": "^1.9.7",
+    "@solana/pay-kit": "0.15.1",
     "@types/node": "^20",
     "@types/pg": "8.23.1",
     "@wallet-standard/app": "^1.1.1",
     "@wallet-standard/base": "^1.1.1",
     "buffer": "^6.0.3",
+    "mppx": "0.22.14",
     "pg": "8.23.1",
     "typescript": "^5",
     "vite": "^8.4.2"
+  },
+  "peerDependencies": {
+    "@solana/pay-kit": "0.15.1",
+    "mppx": "0.22.14"
+  },
+  "peerDependenciesMeta": {
+    "@solana/pay-kit": {
+      "optional": true
+    },
+    "mppx": {
+      "optional": true
+    }
   }
 }

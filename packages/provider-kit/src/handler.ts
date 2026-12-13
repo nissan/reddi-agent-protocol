@@ -32,7 +32,8 @@
  * and that settle has a closing receipt of its own.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { EXACT_SCHEME, ExactFailureBrake, ExactMemos, MemoryExactJournal, exactRefundInstruction, exactRequirements, peekPaymentScheme, readExactPayment, type ExactJournal, type ExactPaymentRecord, type ExactSettler, type ExactTerms } from "./exact.js";
+import { MPP_CHARGE_RAIL, isMppAuthorization, readMppCredential, type MppChargeDesk, type MppChargeQuote } from "./mpp-charge.js";
+import { EXACT_SCHEME, ExactFailureBrake, ExactMemos, MemoryExactJournal, exactRefundInstruction, exactRequirements, peekPaymentScheme, readExactPayment, type ExactJournal, type ExactPaymentRecord, type ExactSettled, type ExactSettler, type ExactTerms } from "./exact.js";
 import { hashReddiReceiptV2, signReddiReceiptV2, type ReddiReceiptV2, type ReddiReceiptV2Session } from "@redditech/agent-protocol/receipt-v2";
 import { PublicKey } from "@solana/web3.js";
 import {
@@ -228,8 +229,14 @@ export interface ProviderDeps {
    * the provider offers and takes none, whatever its config says.
    */
   exact?: ExactSettler;
-  /** Where `exact` payments taken are recorded before the model runs. In memory when not given. */
+  /** Where `exact` and MPP charge payments taken are recorded before the model runs. In memory when not given. */
   exactJournal?: ExactJournal;
+  /**
+   * Takes MPP `charge` payments (`payments.mppCharge`): checks the buyer's
+   * signed transfer, signs it as fee payer and sends it. Without it the
+   * provider offers and takes none, whatever its config says.
+   */
+  mppCharge?: MppChargeDesk;
   /** Ed25519 signature by the provider wallet, for receipts. */
   signMessage: (message: Uint8Array) => Uint8Array | Promise<Uint8Array>;
   now?: () => Date;
@@ -244,6 +251,8 @@ interface X402V2Slot {
   refusal?: { code: string; message: string };
   /** The `PAYMENT-SIGNATURE` of a standard `exact` payment, for the exact path to read. */
   exact?: string;
+  /** The `Authorization: Payment` of an MPP charge payment, for the MPP path to read. */
+  mpp?: string;
 }
 
 /** Headers that carry a payment or its signatures in RAP's own form. None may ride with `PAYMENT-SIGNATURE`. */
@@ -313,7 +322,14 @@ export function providerMetadata(config: ProviderConfig): Record<string, unknown
       ...(config.outputUnit ? { outputUnit: config.outputUnit } : {}),
     },
     // Standard payments this provider switched on beside RAP escrow, and what they do not carry. Absent: none.
-    ...(config.exact.enabled && !sol && !config.decision && !config.media ? { payments: { exact: { scheme: "exact", rail: "x402-exact", refundOfUnusedTokens: false, judge: false, rating: false } } } : {}),
+    ...((config.exact.enabled || config.mppCharge.enabled) && !sol && !config.decision && !config.media
+      ? {
+          payments: {
+            ...(config.exact.enabled ? { exact: { scheme: "exact", rail: "x402-exact", refundOfUnusedTokens: false, judge: false, rating: false } } : {}),
+            ...(config.mppCharge.enabled ? { mppCharge: { method: "solana", intent: "charge", rail: MPP_CHARGE_RAIL, refundOfUnusedTokens: false, judge: false, rating: false } } : {}),
+          },
+        }
+      : {}),
     // Pooled Budget terms, as the ADL states them. Absent: this provider takes no Budgets.
     ...(budget ? { budgets: budget } : {}),
     // How to run a media job here, for a provider that sells speech, images or video.
@@ -336,9 +352,9 @@ export type ProviderHandler = ((request: Request) => Promise<Response>) & {
   settleDueBudgets(): Promise<{ budget: string; status: string }[]>;
   /** Loads the model with one tiny unpaid request (`upstream.warmUp`). Skipped while a call runs or the GPU is busy. */
   warmUp(): Promise<{ warmed: boolean; ms?: number; reason?: string }>;
-  /** Sends back standard `exact` payments that were taken and never answered (a stop mid-call). Run once at start. */
+  /** Sends back standard `exact` and MPP charge payments that were taken and never answered (a stop mid-call). Run once at start. */
   refundUnservedExact(): Promise<{ memo: string; status: "refunded" | "owed" }[]>;
-  /** Looks again at `exact` payments that were sent and not seen to land: one that landed is sent back, since its call never ran. */
+  /** Looks again at `exact` and MPP charge payments that were sent and not seen to land: one that landed is sent back, since its call never ran. */
   reconcileExact(): Promise<{ memo: string; status: "refunded" | "owed" | "void" | "pending" }[]>;
 };
 
@@ -703,6 +719,37 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       ...(desk.transactionVersions ? { transactionVersions: desk.transactionVersions } : {}),
     };
   };
+  // MPP `charge` payments (#1431). The same price, fee, journal and refund as `exact`; its own memos, so an offer on one rail pays only on that rail.
+  const mppDesk = config.mppCharge.enabled && !budgetOnly && !config.media ? deps.mppCharge : undefined;
+  const mppMemos = new ExactMemos();
+  const mppBrake = new ExactFailureBrake(config.mppCharge.maxFailedSettlesPerHour);
+  const mppTerms = (messages: readonly UpstreamMessage[], requestedMax?: number): ExactTerms | undefined => {
+    if (!mppDesk || config.paused || mppBrake.tripped(nowMs())) return undefined;
+    const amount = lockMinimum(messages, requestedMax);
+    if (amount <= 0n) return undefined;
+    return {
+      caip2: signingCaip2,
+      mint: terms.mint.toBase58(),
+      payTo: terms.payee.toBase58(),
+      amount,
+      fee: protocolFeeBaseUnits(amount, protocolFeeBpsAt(nowMs())),
+      treasury: ESCROW_PROTOCOL_TREASURY.toBase58(),
+      feePayer: mppDesk.terms().feePayer,
+    };
+  };
+  const mppQuote = (mt: ExactTerms, memo: string): MppChargeQuote => ({
+    terms: mt,
+    memo,
+    tokenProgram: terms.tokenProgram.toBase58(),
+    // What the buyer's client shows: a direct payment, not RAP escrow.
+    description: `${config.name}: one call at a fixed price, paid directly (not RAP escrow: no refund of unused tokens, no judge, no rating)`,
+  });
+  /** The `WWW-Authenticate: Payment` value for this request, or undefined when MPP charge is off or cannot be offered now. */
+  const mppOffer = async (bodyHash: string, messages: readonly UpstreamMessage[], requestedMax?: number): Promise<string | undefined> => {
+    const mt = mppTerms(messages, requestedMax);
+    if (!mt || !mppDesk) return undefined;
+    return mppDesk.challenge(mppQuote(mt, mppMemos.issue(bodyHash, mt, nowMs()))).catch((): undefined => undefined);
+  };
   const exactOffer = (bodyHash: string, messages: readonly UpstreamMessage[], requestedMax?: number) => {
     const xt = exactTerms(messages, requestedMax);
     return xt ? [exactRequirements(xt, exactMemos.issue(bodyHash, xt, nowMs()))] : [];
@@ -728,13 +775,12 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     }
   };
   /** Payments sent and not seen to land, with what the settler needs to look at them again. Held in memory: after a stop they are the operator's, from the journal. */
-  const exactUnconfirmed = new Map<string, { payment: Parameters<ExactSettler["settle"]>[0]; requirements: Parameters<ExactSettler["settle"]>[1]; record: ExactPaymentRecord; sinceMs: number }>();
+  const exactUnconfirmed = new Map<string, { resettle: () => Promise<ExactSettled>; record: ExactPaymentRecord; sinceMs: number }>();
   const EXACT_UNCONFIRMED_MS = 10 * 60_000;
   const reconcileExact = async (): Promise<{ memo: string; status: "refunded" | "owed" | "void" | "pending" }[]> => {
     const done: { memo: string; status: "refunded" | "owed" | "void" | "pending" }[] = [];
-    if (!exactDesk) return done;
     for (const [memo, held] of [...exactUnconfirmed]) {
-      const settled = await exactDesk.settle(held.payment, held.requirements).catch((): Awaited<ReturnType<ExactSettler["settle"]>> => ({ ok: false, reason: "settle_failed", landed: "unknown", sent: true }));
+      const settled = await held.resettle().catch((): ExactSettled => ({ ok: false, reason: "settle_failed", landed: "unknown", sent: true }));
       if (settled.ok) {
         // It landed after all, and its call never ran: the whole amount goes back.
         exactUnconfirmed.delete(memo);
@@ -1400,6 +1446,16 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
   async function paidChat(request: Request): Promise<Response> {
     const x402: X402V2Slot = {};
     const value = request.headers.get(PAYMENT_SIGNATURE_HEADER);
+    const authorization = request.headers.get("authorization");
+    if (isMppAuthorization(authorization)) {
+      // An MPP credential. One payment a request, here too.
+      const other = [PAYMENT_SIGNATURE_HEADER, ...X402_V2_EXCLUSIVE_HEADERS].find((name) => request.headers.has(name));
+      if (other) return refuse(400, "invalid_request", `Pay a call with Authorization: Payment or with ${other}, not both. Nothing was accepted.`, { charged: false });
+      const headers = new Headers(request.headers);
+      headers.delete("authorization");
+      x402.mpp = authorization;
+      return lockOrBudgetChat(new Request(request, { headers }), x402);
+    }
     if (value === null) return lockOrBudgetChat(request, x402);
     // One payment a request. No guessing which of two the buyer meant.
     const other = X402_V2_EXCLUSIVE_HEADERS.find((name) => request.headers.has(name));
@@ -1516,20 +1572,24 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       ],
       ...(error ? { error } : {}),
     });
-    const offerHeaders = (error?: string) => ({ "x402-request": JSON.stringify(offer()), [PAYMENT_REQUIRED_HEADER]: x402.required!(error), "cache-control": "no-store" });
+    const offerHeaders = (error?: string, mppChallenge?: string): Record<string, string> => ({ "x402-request": JSON.stringify(offer()), [PAYMENT_REQUIRED_HEADER]: x402.required!(error), ...(mppChallenge ? { "www-authenticate": mppChallenge } : {}), "cache-control": "no-store" });
+    if (x402.mpp !== undefined) {
+      if (header !== undefined || budgetCall) return refuse(400, "invalid_request", "Pay a call one way. Nothing was accepted.", { charged: false });
+      return mppPaidCall({ value: x402.mpp, requestText, upstreamMessages, temperature, requestedMax, offerHeaders });
+    }
     if (x402.exact !== undefined) {
       if (header !== undefined || budgetCall) return refuse(400, "invalid_request", "Pay a call one way. Nothing was accepted.", { charged: false });
       return exactPaidCall({ value: x402.exact, requestText, upstreamMessages, temperature, requestedMax, offerHeaders });
     }
     if (header === undefined && !budgetCall && x402.refusal) {
-      return refuse(402, x402.refusal.code, x402.refusal.message, { metered: offer(), charged: false }, offerHeaders(x402.refusal.code));
+      return refuse(402, x402.refusal.code, x402.refusal.message, { metered: offer(), charged: false }, offerHeaders(x402.refusal.code, await mppOffer(sha256Hex(requestText), upstreamMessages, requestedMax)));
     }
     if (header === undefined && !budgetCall) {
       // A busy provider says so before the buyer locks anything.
       const free = await capacity.check(nowMs());
       if (!free.ok) return busy(free, `Nothing was asked of you; try again in ${free.retryAfterSeconds} seconds.`);
       const budgetOffer = budgetDesk ? { budget: budgetDesk.offer(lockMinimum(upstreamMessages, requestedMax)) } : {};
-      return refuse(402, "payment_required", "Lock at least the minimum in a metered escrow payable to this provider, then repeat the request with the lock in x402-payment.", { metered: offer(), ...budgetOffer }, offerHeaders());
+      return refuse(402, "payment_required", "Lock at least the minimum in a metered escrow payable to this provider, then repeat the request with the lock in x402-payment.", { metered: offer(), ...budgetOffer }, offerHeaders(undefined, await mppOffer(sha256Hex(requestText), upstreamMessages, requestedMax)));
     }
     if (header !== undefined && budgetCall) return refuse(400, "invalid_request", "Pay a call with a lock or a budget, not both.", { charged: false });
     if (header !== undefined && "error" in header) return refuse(402, "invalid_receipt", header.error, { metered: offer() });
@@ -1655,7 +1715,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
    * confirmed before the model is asked anything. If the model then fails, the
    * whole amount goes back by transfer.
    */
-  async function exactPaidCall(call: { value: string; requestText: string; upstreamMessages: UpstreamMessage[]; temperature: number | undefined; requestedMax: number | undefined; offerHeaders: (error?: string) => Record<string, string> }): Promise<Response> {
+  async function exactPaidCall(call: DirectCall): Promise<Response> {
     const bodyHash = sha256Hex(call.requestText);
     // Every refusal before the payment is sent quotes the price again, with a fresh memo.
     const again = (status: number, code: string, message: string, extra: Record<string, unknown> = {}) => refuse(status, code, `${message} Nothing was accepted or charged.`, { charged: false, ...extra }, call.offerHeaders(code));
@@ -1696,66 +1756,190 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       log({ event: "exact_refused", reason: verdict.reason, ...(verdict.detail ? { detail: verdict.detail } : {}) });
       return again(402, "payment_invalid", `The payment transaction was refused before it was sent: ${verdict.reason}.`, { reason: verdict.reason });
     }
-    if (!exactMemos.claim(offerMemo, nowMs())) return again(409, "memo_spent", "This offer was already paid; one payment buys one call.");
+    return directPaidCall({
+      rail: "x402-exact",
+      memos: exactMemos,
+      brake: exactBrake,
+      xt,
+      offerMemo,
+      bodyHash,
+      payer: verdict.payer,
+      call,
+      again,
+      settle: () => exactDesk.settle(payment, requirements),
+      paidHeaders: (settled, amounts) => ({ [PAYMENT_RESPONSE_HEADER]: encodePaymentResponse({ success: true, transaction: settled.transaction, network: signingCaip2, payer: settled.payer, amount: xt.amount.toString(), extra: { settlement: "direct", rail: "x402-exact", ...amounts } }) }),
+      refundedHeaders: (code, refundSignature, settled) => ({ [PAYMENT_RESPONSE_HEADER]: encodePaymentResponse({ success: false, errorReason: code, transaction: refundSignature, network: signingCaip2, payer: settled.payer }) }),
+    });
+  }
+
+  /**
+   * A call paid with an MPP `charge` credential (#1431). The same order as
+   * `exact`: the credential is held to the price this provider works out for
+   * this request and to the memo it issued for it, the transfer is sent with
+   * the provider as fee payer and confirmed, then the model runs; if the model
+   * fails, the whole amount goes back by transfer.
+   */
+  async function mppPaidCall(call: DirectCall): Promise<Response> {
+    const bodyHash = sha256Hex(call.requestText);
+    // Every refusal before the payment is sent quotes the price again, with a fresh challenge.
+    const again = async (status: number, code: string, message: string, extra: Record<string, unknown> = {}) =>
+      refuse(status, code, `${message} Nothing was accepted or charged.`, { charged: false, ...extra }, call.offerHeaders(code, await mppOffer(bodyHash, call.upstreamMessages, call.requestedMax)));
+    const mt = mppTerms(call.upstreamMessages, call.requestedMax);
+    if (!mt || !mppDesk) return again(402, "unsupported_scheme", "This provider does not take MPP charge payments now.");
+    const read = readMppCredential(call.value, { mint: mt.mint, tokenProgram: terms.tokenProgram.toBase58() });
+    if (!read.ok) {
+      const why: Record<typeof read.reason, string> = {
+        malformed: "Authorization: Payment must carry an MPP charge credential with one signed transaction.",
+        not_solana_charge: "This provider takes the MPP charge intent on Solana only.",
+        push_mode: "Send the signed transaction for this provider to broadcast; a payment the buyer already sent is not taken.",
+        transaction_unreadable: "The payment transaction could not be read.",
+        lookup_tables: "The payment transaction must name its accounts itself, without lookup tables.",
+        no_transfer: "The payment transaction has no transfer of this provider's token.",
+        payers_differ: "Every transfer in the payment must be signed by the same payer.",
+        not_own_account: "The payment must come from the payer's own token account.",
+        payer_not_signer: "The payer must sign the payment transaction.",
+      };
+      return again(402, read.reason === "malformed" ? "payment_malformed" : "payment_invalid", why[read.reason], { reason: read.reason });
+    }
+    const view = read.view;
+    if (view.currency !== mt.mint) return again(402, "asset_mismatch", `This provider is paid in the token ${mt.mint}.`);
+    if (view.recipient !== mt.payTo) return again(402, "pay_to_mismatch", "The payment names another provider wallet.");
+    if (view.amount !== mt.amount.toString()) return again(402, "amount_mismatch", `This request costs ${mt.amount.toString()} base units on this rail.`);
+    const known = mppMemos.check(view.externalId, bodyHash, mt, nowMs());
+    if (!known.ok) {
+      const why = { memo_unknown: "The payment's reference is not one this provider issued for this request at this price.", memo_expired: "The challenge this payment answers has expired.", memo_spent: "This challenge was already paid; one payment buys one call." }[known.reason];
+      return again(known.reason === "memo_spent" ? 409 : 402, known.reason, why);
+    }
+    const offerMemo = view.externalId as string;
+
+    if (!clusterConfirmed) {
+      const cluster = await checkProviderCluster(() => deps.chain.readGenesisHash(), config.network, config.genesisHash);
+      if (!cluster.ok) {
+        log({ event: "cluster_check_failed", reason: cluster.reason });
+        return refuse(503, cluster.reason, cluster.reason === "wrong_cluster" ? "This provider's chain connection is misconfigured. Nothing was accepted." : cluster.message, { charged: false });
+      }
+      clusterConfirmed = true;
+    }
+    if (await protocolPaused()) return refusePaused();
+    // Busy: the payment is not sent, so the buyer keeps its money.
+    const free = await capacity.check(nowMs());
+    if (!free.ok) return busy(free, `Nothing was charged and your payment was not sent; ask again in ${free.retryAfterSeconds} seconds.`);
+
+    const quote = mppQuote(mt, offerMemo);
+    // What a paid answer carries for the buyer's client: pay-kit's own receipt headers.
+    let receiptHeaders: Record<string, string> = {};
+    return directPaidCall({
+      rail: MPP_CHARGE_RAIL,
+      memos: mppMemos,
+      brake: mppBrake,
+      xt: mt,
+      offerMemo,
+      bodyHash,
+      payer: view.payer,
+      call,
+      again,
+      settle: async () => {
+        const settled = await mppDesk.settle(call.value, quote, view.payer);
+        if (settled.ok) receiptHeaders = settled.headers;
+        return settled;
+      },
+      paidHeaders: () => receiptHeaders,
+      refundedHeaders: () => ({}),
+    });
+  }
+
+  /** One paid request on a direct rail, as its path hands it over. */
+  interface DirectCall {
+    value: string;
+    requestText: string;
+    upstreamMessages: UpstreamMessage[];
+    temperature: number | undefined;
+    requestedMax: number | undefined;
+    offerHeaders: (error?: string, mppChallenge?: string) => Record<string, string>;
+  }
+
+  /**
+   * What `exact` and MPP charge share once a payment has passed its rail's own
+   * checks: take the offer's memo and a model slot, send the payment, write it
+   * down, run the model, and either answer with a signed receipt or send the
+   * whole amount back.
+   */
+  async function directPaidCall(input: {
+    rail: "x402-exact" | typeof MPP_CHARGE_RAIL;
+    memos: ExactMemos;
+    brake: ExactFailureBrake;
+    xt: ExactTerms;
+    offerMemo: string;
+    bodyHash: string;
+    payer: string;
+    call: DirectCall;
+    again: (status: number, code: string, message: string, extra?: Record<string, unknown>) => Response | Promise<Response>;
+    /** Sends the payment. Called again later for one not seen to land: it looks, it never sends twice. */
+    settle: () => Promise<ExactSettled>;
+    paidHeaders: (settled: Extract<ExactSettled, { ok: true }>, amounts: { charged: string; fee: string; provider: string; currency: string }) => Record<string, string>;
+    refundedHeaders: (code: string, refundSignature: string, settled: Extract<ExactSettled, { ok: true }>) => Record<string, string>;
+  }): Promise<Response> {
+    const { rail, offerMemo, bodyHash, again } = input;
+    const railNote = rail === "x402-exact" ? {} : { rail };
+    if (!input.memos.claim(offerMemo, nowMs())) return again(409, "memo_spent", "This offer was already paid; one payment buys one call.");
     const slot = await capacity.take(nowMs());
     if (!slot.ok) {
-      exactMemos.release(offerMemo);
+      input.memos.release(offerMemo);
       return busy(slot, "Nothing was charged and your payment was not sent.");
     }
     // From here a model slot is held: `callModel` gives it back, and so does every return before it.
-    const settled = await exactDesk.settle(payment, requirements).catch((): Awaited<ReturnType<ExactSettler["settle"]>> => ({ ok: false, reason: "settle_failed", landed: "unknown", sent: true }));
+    const settled = await input.settle().catch((): ExactSettled => ({ ok: false, reason: "settle_failed", landed: "unknown", sent: true }));
     if (!settled.ok) {
       gate.leave();
-      log({ event: "exact_settle_failed", reason: settled.reason, landed: settled.landed, sent: settled.sent, ...(settled.transaction ? { transaction: settled.transaction } : {}), alert: settled.landed === "unknown" });
+      log({ event: "exact_settle_failed", rail, reason: settled.reason, landed: settled.landed, sent: settled.sent, ...(settled.transaction ? { transaction: settled.transaction } : {}), alert: settled.landed === "unknown" });
       // Each transaction that reached the network cost the provider its fee, or may have. Counted against the hourly limit.
-      if (settled.sent) exactBrake.note(nowMs());
+      if (settled.sent) input.brake.note(nowMs());
       if (settled.landed === false) {
         // Refused before it was sent, or failed on chain: no money moved and the offer can be paid again.
-        exactMemos.release(offerMemo);
+        input.memos.release(offerMemo);
         return again(402, "payment_failed", `The payment could not be taken: ${settled.reason}.`, { reason: settled.reason });
       }
       // Sent and not seen to land. Kept and looked at again: if it did land, it is sent back, since the call did not run.
-      const unconfirmed: ExactPaymentRecord = { memo: offerMemo, payer: verdict.payer, amount: xt.amount.toString(), mint: xt.mint, transaction: settled.transaction ?? "", status: "unconfirmed", atMs: nowMs() };
-      exactUnconfirmed.set(offerMemo, { payment, requirements, record: unconfirmed, sinceMs: nowMs() });
+      const unconfirmed: ExactPaymentRecord = { memo: offerMemo, payer: input.payer, amount: input.xt.amount.toString(), mint: input.xt.mint, transaction: settled.transaction ?? "", status: "unconfirmed", ...railNote, atMs: nowMs() };
+      exactUnconfirmed.set(offerMemo, { resettle: input.settle, record: unconfirmed, sinceMs: nowMs() });
       await exactNote(unconfirmed);
       return refuse(502, "payment_unconfirmed", "The payment was sent but was not seen to land in time, so the call did not run. This provider keeps checking it: if it landed, the whole amount is sent back to you.", { charged: "unknown", ...(settled.transaction ? { transaction: settled.transaction } : {}) }, { "retry-after": "30" });
     }
 
     const requestId = randomUUID();
-    const record: ExactPaymentRecord = { memo: offerMemo, payer: settled.payer, amount: xt.amount.toString(), mint: xt.mint, transaction: settled.transaction, status: "paid", atMs: nowMs() };
+    const record: ExactPaymentRecord = { memo: offerMemo, payer: settled.payer, amount: input.xt.amount.toString(), mint: input.xt.mint, transaction: settled.transaction, status: "paid", ...railNote, atMs: nowMs() };
     // Written before the model runs, so a stop mid-call leaves a payment that the next start sends back.
     await exactNote(record);
     const failed = async (status: number, code: string, message: string): Promise<Response> => {
       const refund = await exactRefund(record);
-      const paymentResponse = encodePaymentResponse({ success: false, errorReason: code, transaction: refund.ok ? refund.signature : "", network: signingCaip2, payer: settled.payer });
       return refund.ok
-        ? refuse(status, code, `${message} Your payment was sent back in full.`, { charged: false, paymentTransaction: settled.transaction, refundSignature: refund.signature }, { [PAYMENT_RESPONSE_HEADER]: paymentResponse })
+        ? refuse(status, code, `${message} Your payment was sent back in full.`, { charged: false, paymentTransaction: settled.transaction, refundSignature: refund.signature }, input.refundedHeaders(code, refund.signature, settled))
         : refuse(status, code, `${message} Your payment could not be sent back just now; this provider owes you the full amount and has signed that below.`, { charged: true, paymentTransaction: settled.transaction, ...(refund.debt ? { debt: refund.debt } : {}) });
     };
 
-    const outputTokens = outputLimit(terms, call.requestedMax);
+    const outputTokens = outputLimit(terms, input.call.requestedMax);
     let upstream: Record<string, unknown>;
     try {
-      upstream = await callModel({ model: config.upstream.model, messages: call.upstreamMessages, ...(call.temperature === undefined ? {} : { temperature: call.temperature }), max_tokens: outputTokens });
+      upstream = await callModel({ model: config.upstream.model, messages: input.call.upstreamMessages, ...(input.call.temperature === undefined ? {} : { temperature: input.call.temperature }), max_tokens: outputTokens });
     } catch (error) {
       await noteUpstreamFailure(error);
       if (error instanceof UpstreamRefusal) {
-        log({ event: "request_refused", requestId, code: error.code, rail: "x402-exact" });
+        log({ event: "request_refused", requestId, code: error.code, rail });
         return failed(error.status ?? 502, error.code, error.message);
       }
-      log({ event: "upstream_failed", requestId, rail: "x402-exact", detail: error instanceof Error ? error.message : "unknown" });
+      log({ event: "upstream_failed", requestId, rail, detail: error instanceof Error ? error.message : "unknown" });
       return failed(502, "model_unavailable", "The model did not answer.");
     }
 
-    const usage = usageFrom(upstream, estimateInputTokens(call.upstreamMessages));
+    const usage = usageFrom(upstream, estimateInputTokens(input.call.upstreamMessages));
     const currency = terms.price.currency;
-    const amounts = { charged: baseUnitsToDecimal(xt.amount, decimals), fee: baseUnitsToDecimal(xt.fee, decimals), provider: baseUnitsToDecimal(xt.amount - xt.fee, decimals) };
+    const amounts = { charged: baseUnitsToDecimal(input.xt.amount, decimals), fee: baseUnitsToDecimal(input.xt.fee, decimals), provider: baseUnitsToDecimal(input.xt.amount - input.xt.fee, decimals) };
     const reddi = {
       requestId,
       provider: config.wallet,
       model: config.model,
       // A standard payment, not RAP escrow: a fixed price, whatever the answer used.
-      payment: { rail: "x402-exact", settlement: "direct", currency, ...amounts, transaction: settled.transaction, payer: settled.payer, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, refundOfUnusedTokens: false },
+      payment: { rail, settlement: "direct", currency, ...amounts, transaction: settled.transaction, payer: settled.payer, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, refundOfUnusedTokens: false },
     };
     const responseText = JSON.stringify({ ...upstream, reddi });
     let receiptHeader: string | undefined;
@@ -1770,9 +1954,9 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
           network: config.network,
           txSignature: settled.transaction,
           currency,
-          mint: xt.mint,
-          amount: xt.amount.toString(),
-          fee: xt.fee > 0n ? { amount: xt.fee.toString(), treasury: xt.treasury } : { amount: "0" },
+          mint: input.xt.mint,
+          amount: input.xt.amount.toString(),
+          fee: input.xt.fee > 0n ? { amount: input.xt.fee.toString(), treasury: input.xt.treasury } : { amount: "0" },
           payer: settled.payer,
           settlement: "direct",
         },
@@ -1782,12 +1966,11 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       const encoded = Buffer.from(JSON.stringify(signed), "utf8").toString("base64url");
       if (encoded.length <= MAX_RECEIPT_HEADER_CHARS) receiptHeader = encoded;
     } catch {
-      log({ event: "receipt_failed", requestId, rail: "x402-exact" });
+      log({ event: "receipt_failed", requestId, rail });
     }
     await exactNote({ ...record, status: "served", atMs: nowMs() });
-    log({ event: "paid_call", requestId, rail: "x402-exact", transaction: settled.transaction, charged: amounts.charged, fee: amounts.fee, currency, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, receipt: receiptHeader !== undefined });
-    const paymentResponse = encodePaymentResponse({ success: true, transaction: settled.transaction, network: signingCaip2, payer: settled.payer, amount: xt.amount.toString(), extra: { settlement: "direct", rail: "x402-exact", ...amounts, currency } });
-    return new Response(responseText, { status: 200, headers: { ...JSON_HEADERS, [PAYMENT_RESPONSE_HEADER]: paymentResponse, ...(receiptHeader ? { [PROVIDER_RECEIPT_HEADER]: receiptHeader } : {}) } });
+    log({ event: "paid_call", requestId, rail, transaction: settled.transaction, charged: amounts.charged, fee: amounts.fee, currency, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, receipt: receiptHeader !== undefined });
+    return new Response(responseText, { status: 200, headers: { ...JSON_HEADERS, ...input.paidHeaders(settled, { ...amounts, currency }), ...(receiptHeader ? { [PROVIDER_RECEIPT_HEADER]: receiptHeader } : {}) } });
   }
 
   /**

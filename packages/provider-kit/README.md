@@ -407,6 +407,30 @@ What to know before you switch it on:
 - **USDC chat providers only for now.** Not SOL, not decision or media providers, not serverless hosts.
 - Payments taken are written to `.rap-provider/exact-payments.jsonl` (`payments.exact.file`) before the model runs. A payment taken just before a stop is sent back at the next start. A refund that could not be sent, or a payment never seen to land before a stop, is logged with `alert: true` for you to settle by hand: the kit does not send money on a guess.
 
+## MPP charge payments (optional)
+
+A buyer whose agent speaks the Machine Payments Protocol (MPP), for example with the unmodified `@solana/pay-kit` client, can pay you with the MPP `charge` intent on Solana. Install the two packages the kit uses for it, at exactly these versions, beside the kit, then switch it on in `provider.json`:
+
+```bash
+npm install @solana/pay-kit@0.15.1 mppx@0.22.14
+```
+
+```json
+"payments": { "mppCharge": { "enabled": true } }
+```
+
+Your 402 then also carries `WWW-Authenticate: Payment`, next to the x402 offer, so an x402 client and an MPP client each find their own. The buyer's client answers with `Authorization: Payment`, and a paid answer carries `Payment-Receipt` beside your provider's own signed receipt.
+
+It works like standard `exact` payments, and everything in the list above applies here too: a plain USDC transfer of the same fixed price, the RAP fee as a split to the treasury in the same transaction, your provider as fee payer, the payment taken and confirmed before the model runs, the whole amount sent back if the model then fails, the same journal file (`payments.exact.file`) and the same limits (USDC chat providers only, not serverless hosts). `payments.mppCharge.maxFailedSettlesPerHour` (default 20) is this rail's own limit on sponsored transactions that fail.
+
+What is particular to it:
+
+- **The checks on the buyer's transaction are pay-kit's own**, run inside your provider: only the expected transfers, memos and compute budget instructions, simulated before it is sent. The kit does not write its own.
+- **A payment is good for one request.** The challenge carries a short reference (`externalId`) that the kit issued for this request's body and price. pay-kit requires it as a memo in the transaction, and the kit refuses a credential shown with any other request before anything is sent.
+- **The buyer must hand over the signed transaction** for your provider to send. A payment the buyer already sent itself ("push mode") is refused, as the draft requires when the server pays the network fee.
+- **The start fails with a clear message** if the two packages are missing or at another version. The Solana charge draft can still change, so the kit runs only the versions it was checked against.
+- A request that carries two payments (`Authorization: Payment` with `PAYMENT-SIGNATURE` or a RAP header) is refused before either is read.
+
 ## Sessions: several calls, one settle
 
 An agent that makes many small calls to you can lock one escrow and use it for all of them, so it pays one lock and you send one settle. The buyer sends the same `x402-payment` header on every call, plus `x402-session-sequence: 1`, `2`, `3` and so on.

@@ -272,8 +272,15 @@ export interface ProviderConfigFile {
    * withdraws the offer for the rest of an hour once that many sponsored
    * transactions failed in it; `file` records payments taken, so one taken and
    * not served is refunded at the next start.
+   *
+   * `mppCharge` is the Machine Payments Protocol `charge` intent on Solana: a
+   * buyer with an unmodified MPP client (`@solana/pay-kit`, the `pay` CLI)
+   * pays the same fixed price the same way, with the same fee, the same
+   * refund when the model fails and the same limits. It needs
+   * `@solana/pay-kit` and `mppx` installed beside the kit, at the versions the
+   * kit names. Its payments are recorded in `payments.exact.file`.
    */
-  payments?: { exact?: { enabled?: boolean; maxFailedSettlesPerHour?: number; file?: string } };
+  payments?: { exact?: { enabled?: boolean; maxFailedSettlesPerHour?: number; file?: string }; mppCharge?: { enabled?: boolean; maxFailedSettlesPerHour?: number } };
   budgets?: { enabled?: boolean; minReservation?: string; reserveCalls?: number; acceptedJudges?: string[]; minOpenMinutes?: number; file?: string; maxReservesPerHour?: number; maxPriorityFeeLamports?: number; maxFrontedRent?: string; maxPayerAccountsPerDay?: number };
   /**
    * The Solana Agent Registry (ERC-8004 on Solana). `asset` is this provider's
@@ -336,6 +343,8 @@ export interface ProviderConfig {
   budgets: { enabled: boolean; minReservationBaseUnits: bigint; reserveCalls: number; acceptedJudges: PublicKey[]; minOpenSlots: bigint; file: string; maxReservesPerHour: number; maxPriorityFeeLamports: bigint; maxFrontedRentLamports: bigint; maxPayerAccountsPerDay: number };
   /** Standard x402 `exact` payments (`payments.exact`). Off unless switched on. */
   exact: { enabled: boolean; maxFailedSettlesPerHour: number; file: string };
+  /** MPP `charge` payments (`payments.mppCharge`). Off unless switched on. */
+  mppCharge: { enabled: boolean; maxFailedSettlesPerHour: number };
   /** Exact browser origins allowed to call the provider. Empty: none. */
   cors: { allowOrigins: string[] };
   port: number;
@@ -710,6 +719,18 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
     if (file.media !== undefined) errors.push("payments.exact.enabled: a media provider does not take standard exact payments yet");
     if (file.decision !== undefined) errors.push("payments.exact.enabled: a decision provider does not take standard exact payments yet");
   }
+  const mppRaw = paymentsRaw?.mppCharge === undefined ? {} : isRecord(paymentsRaw.mppCharge) ? paymentsRaw.mppCharge : undefined;
+  if (!mppRaw) errors.push("payments.mppCharge: must be an object");
+  if (mppRaw?.enabled !== undefined && typeof mppRaw.enabled !== "boolean") errors.push("payments.mppCharge.enabled: must be true or false");
+  const mppEnabled = mppRaw?.enabled === true;
+  const mppMaxFailedSettlesPerHour = mppRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(mppRaw.maxFailedSettlesPerHour);
+  if (!Number.isSafeInteger(mppMaxFailedSettlesPerHour) || mppMaxFailedSettlesPerHour < 1 || mppMaxFailedSettlesPerHour > 1_000) errors.push("payments.mppCharge.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
+  if (mppEnabled) {
+    // The same bounds as `exact`: a plain transfer in USDC for a chat call.
+    if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.mppCharge.enabled: MPP charge payments are in USDC only for now");
+    if (file.media !== undefined) errors.push("payments.mppCharge.enabled: a media provider does not take MPP charge payments yet");
+    if (file.decision !== undefined) errors.push("payments.mppCharge.enabled: a decision provider does not take MPP charge payments yet");
+  }
   const corsRaw = file.cors === undefined ? {} : isRecord(file.cors) ? file.cors : undefined;
   if (!corsRaw) errors.push("cors: must be an object");
   const originsRaw = corsRaw?.allowOrigins === undefined ? [] : corsRaw.allowOrigins;
@@ -772,6 +793,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       sessions: { enabled: sessionsEnabled, idleMs: idleSeconds * 1_000, file: text(sessionsRaw?.file) || DEFAULT_SESSION_FILE },
       budgets: { enabled: budgetsRaw?.enabled === true, minReservationBaseUnits, reserveCalls, acceptedJudges, minOpenSlots: BigInt(minOpenMinutes) * SLOTS_PER_MINUTE, file: text(budgetsRaw?.file) || DEFAULT_BUDGET_FILE, maxReservesPerHour, maxPriorityFeeLamports: BigInt(maxPriorityFeeLamports), maxFrontedRentLamports, maxPayerAccountsPerDay },
       exact: { enabled: exactEnabled, maxFailedSettlesPerHour, file: text(exactRaw?.file) || DEFAULT_EXACT_FILE },
+      mppCharge: { enabled: mppEnabled, maxFailedSettlesPerHour: mppMaxFailedSettlesPerHour },
       cors: { allowOrigins },
       port,
     },
