@@ -1,0 +1,328 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import test from "node:test";
+import { UpstreamError, UpstreamRefusal, type PgPool, type Upstream, type UpstreamRequest } from "@redditech/provider-kit";
+import { loadProvider, PROVIDERS, type ProviderName } from "../lib/providers.ts";
+import { gatherEvidence, readMint } from "../lib/token-dd/packs.ts";
+import { HttpTokenSources, type SourceResponse, type TokenSources } from "../lib/token-dd/sources.ts";
+import { createTokenDueDiligenceUpstream, MIN_MAX_TOKENS, readRequest, type Brief, type Prompts } from "../lib/token-dd/upstream.ts";
+import type { SourceName } from "../lib/token-dd/types.ts";
+
+// Synthetic responses shaped like the live ones (from Reddi-REDD's fixtures). Not market facts.
+const MINT = "F8ZJwgFP3Nihc39goyHXNfdTtgMauw6bEMjSpn6P94Lp";
+const SOL = "So11111111111111111111111111111111111111112";
+const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+const BODIES = {
+  price: { [MINT]: { usdPrice: 0.4221, blockId: 389000001, decimals: 6, priceChange24h: -3.0 } },
+  token: [
+    { id: "ACMEfake1111111111111111111111111111111111111", symbol: "ACME", name: "ACME look-alike", circSupply: 999999999, holderCount: 12 },
+    { id: MINT, name: "Acme Protocol", symbol: "ACME", decimals: 6, circSupply: 101200000, totalSupply: 250000000, holderCount: 21650 },
+  ],
+  dex: [
+    { chainId: "solana", dexId: "orca", pairAddress: "9vqYJjDUFecLL2xPUC4Rc7hyCtZ6iJ4mDiVZX7aFXoAe", baseToken: { address: MINT, symbol: "ACME" }, quoteToken: { address: USDC, symbol: "USDC" }, priceUsd: "0.4225", txns: { h24: { buys: 400, sells: 380 } }, volume: { h24: 210000 }, priceChange: { h24: -2.9 }, liquidity: { usd: 480000 }, fdv: 105625000, marketCap: 42757000 },
+    { chainId: "solana", dexId: "raydium", pairAddress: "4LMMDrG6fFyiugkbx2jN27Y1f1SWKESmpi1kg6CPLpMW", baseToken: { address: MINT, symbol: "ACME" }, quoteToken: { address: SOL, symbol: "SOL" }, priceUsd: "0.4211", txns: { h24: { buys: 1500, sells: 1400 } }, volume: { h24: 870500 }, priceChange: { h24: -3.2 }, liquidity: { usd: 1262000 }, fdv: 168440000, marketCap: 42110000 },
+    { chainId: "solana", dexId: "meteora", pairAddress: "2QdhepnKRTLjjSqPL1PtKNwqrUkoLee5Gqs8bvZhRdMv", baseToken: { address: "OtherToken11111111111111111111111111111111", symbol: "OTHER" }, quoteToken: { address: "AlsoNotThisMint1111111111111111111111111111", symbol: "X" }, liquidity: { usd: 999999999 } },
+  ],
+  account: { result: { context: { slot: 1 }, value: { owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", data: { program: "spl-token", parsed: { type: "mint", info: { decimals: 6, supply: "250000000000000", mintAuthority: null, freezeAuthority: "Fr33zeAuthority1111111111111111111111111111" } } } } } },
+  supply: { result: { value: { amount: "250000000000000", decimals: 6, uiAmount: 250000000, uiAmountString: "250000000" } } },
+  largest: { result: { value: [{ uiAmountString: "25000000" }, { uiAmountString: "50000000" }, ...Array.from({ length: 10 }, () => ({ uiAmountString: "2500000" }))] } },
+};
+
+function response(source: SourceName, endpoint: string, body: unknown, status = 200): SourceResponse {
+  return { source, endpoint, status, body, retrievedAt: "2026-12-13T00:00:00.000Z", digest: "d".repeat(64), ...(status === 200 ? {} : { error: `HTTP ${status}` }) };
+}
+
+function sources(over: Partial<Record<keyof typeof BODIES, SourceResponse>> = {}): TokenSources {
+  return {
+    jupiterPrice: async () => over.price ?? response("jupiter", "/price/v3", BODIES.price),
+    jupiterToken: async () => over.token ?? response("jupiter-tokens", "/tokens/v2/search", BODIES.token),
+    dexPairs: async () => over.dex ?? response("dexscreener", "/token-pairs/v1/solana/{mint}", BODIES.dex),
+    mintAccount: async () => over.account ?? response("solana-rpc", "getAccountInfo", BODIES.account),
+    tokenSupply: async () => over.supply ?? response("solana-rpc", "getTokenSupply", BODIES.supply),
+    largestAccounts: async () => over.largest ?? response("solana-rpc", "getTokenLargestAccounts", BODIES.largest),
+  };
+}
+
+const PROMPTS: Prompts = { market: "MARKET PROMPT", liquidity: "LIQUIDITY PROMPT", safety: "SAFETY PROMPT", composer: "COMPOSER PROMPT" };
+
+/** A model that answers each role from a table, keyed by the role's system prompt. */
+function model(answers: Partial<Record<keyof Prompts, string | Error>>, seen: UpstreamRequest[] = []): Upstream {
+  return {
+    async createChatCompletion(request) {
+      seen.push(request);
+      const role = (Object.keys(PROMPTS) as (keyof Prompts)[]).find((r) => PROMPTS[r] === request.messages[0]!.content)!;
+      const answer = answers[role];
+      if (answer === undefined || answer instanceof Error) throw answer ?? new UpstreamError("the model could not be reached");
+      return { choices: [{ message: { role: "assistant", content: answer } }], usage: { prompt_tokens: 100, completion_tokens: 50 } };
+    },
+  };
+}
+
+const GOOD = {
+  market: JSON.stringify({ findings: [{ text: "The price is $0.4221 [M1], a 24-hour change of -3% [M2].", claims: [{ observationId: "M1", value: 0.4221, unit: "USD" }, { observationId: "M2", value: -3, unit: "percent" }] }] }),
+  liquidity: JSON.stringify({ findings: [{ text: "The deepest pool holds $1,262,000 in reserve [L3].", claims: [{ observationId: "L3", value: 1262000, unit: "USD" }] }] }),
+  safety: JSON.stringify({ findings: [{ text: "The mint authority has been renounced [S1]. The ten largest token accounts hold 38% of supply [S6].", claims: [{ observationId: "S6", value: 38, unit: "percent" }] }] }),
+  composer: JSON.stringify({ summary: "Price and change are reported [M1] [M2]. The mint authority is renounced [S1].", open_questions: ["Who holds the freeze authority?"] }),
+};
+
+const ask = (upstream: Upstream, content: string, max_tokens = 24000) => upstream.createChatCompletion({ model: "test-model", messages: [{ role: "system", content: "kit prompt ".repeat(400) }, { role: "user", content }], max_tokens });
+const contentOf = (body: Record<string, unknown>) => (body.choices as Array<{ message: { content: string } }>)[0]!.message.content;
+const refusal = async (p: Promise<unknown>) => {
+  try {
+    await p;
+  } catch (error) {
+    return error;
+  }
+  assert.fail("expected the call to be refused");
+};
+
+test("a request names exactly one mint, as text or JSON; a name never starts a run", () => {
+  assert.deepEqual(readRequest(MINT), { mint: MINT, format: "markdown" });
+  assert.deepEqual(readRequest(`Please check ${MINT} for me`), { mint: MINT, format: "markdown" });
+  assert.deepEqual(readRequest(JSON.stringify({ mint: MINT, format: "json" })), { mint: MINT, format: "json" });
+  assert.ok("problem" in readRequest("JUP"));
+  assert.ok("problem" in readRequest(JSON.stringify({ token: "Jupiter" })));
+  assert.ok("problem" in readRequest(`${MINT} and ${SOL}`));
+});
+
+test("the evidence packs carry each figure with its source, and ignore look-alikes and other tokens' pools", async () => {
+  const e = await gatherEvidence(MINT, sources());
+  assert.deepEqual(e.asset, { mint: MINT, name: "Acme Protocol", symbol: "ACME" });
+  const by = (role: "market" | "liquidity" | "safety", metric: string) => e.packs[role].observations.filter((o) => o.metric === metric);
+  assert.equal(by("market", "price")[0]!.value, 0.4221);
+  assert.equal(by("market", "price")[0]!.source.name, "jupiter");
+  assert.equal(by("market", "volume_24h")[0]!.value, 1080500);
+  // The deepest pool where this token is the base, not the first one listed.
+  assert.equal(by("market", "market_cap")[0]!.value, 42110000);
+  assert.equal(by("market", "total_supply")[0]!.value, 250000000);
+  // The row for this exact mint, not the look-alike Jupiter's search lists first.
+  assert.equal(by("market", "circulating_supply")[0]!.value, 101200000);
+  assert.equal(by("market", "circulating_share")[0]!.value, 40.48);
+  assert.deepEqual(by("market", "circulating_share")[0]!.derivation!.inputs, ["M7", "M6"]);
+  assert.equal(by("liquidity", "pools_returned")[0]!.value, 2);
+  assert.equal(by("liquidity", "pools_reserve_sum")[0]!.value, 1742000);
+  assert.deepEqual(by("liquidity", "pool_reserve").map((o) => [o.value, o.poolAddress]), [[1262000, "4LMMDrG6fFyiugkbx2jN27Y1f1SWKESmpi1kg6CPLpMW"], [480000, "9vqYJjDUFecLL2xPUC4Rc7hyCtZ6iJ4mDiVZX7aFXoAe"]]);
+  assert.deepEqual([by("safety", "mint_authority")[0]!.value, by("safety", "mint_authority")[0]!.coverage], ["none", "null"]);
+  assert.deepEqual([by("safety", "freeze_authority")[0]!.value, by("safety", "freeze_authority")[0]!.coverage], ["Fr33zeAuthority1111111111111111111111111111", "present"]);
+  assert.equal(by("safety", "holder_count")[0]!.value, 21650);
+  assert.equal(by("safety", "largest_holder_share")[0]!.value, 20);
+  assert.equal(by("safety", "top10_holder_share")[0]!.value, 38);
+  for (const role of ["market", "liquidity", "safety"] as const) for (const o of e.packs[role].observations) assert.equal(o.mint, MINT);
+});
+
+test("a figure a source did not give is recorded as not available with the reason, never guessed", async () => {
+  const e = await gatherEvidence(MINT, sources({ price: response("jupiter", "/price/v3", null, 429), largest: response("solana-rpc", "getTokenLargestAccounts", null, 0), account: response("solana-rpc", "getAccountInfo", null, 0) }));
+  const price = e.packs.market.observations.find((o) => o.metric === "price")!;
+  assert.deepEqual([price.value, price.coverage], [null, "denied"]);
+  assert.match(price.note!, /Jupiter Price API v3 did not answer \(HTTP 429\)/);
+  const top = e.packs.safety.observations.find((o) => o.metric === "top10_holder_share")!;
+  assert.deepEqual([top.value, top.coverage], [null, "denied"]);
+  const authority = e.packs.safety.observations.find((o) => o.metric === "mint_authority")!;
+  assert.deepEqual([authority.value, authority.coverage], [null, "denied"]);
+  assert.equal(e.mint.state, "unknown");
+  assert.equal(e.empty, false);
+});
+
+test("the mint account says whether the address is a mint at all", () => {
+  assert.equal(readMint(response("solana-rpc", "getAccountInfo", { result: { value: null } })).state, "not_found");
+  assert.equal(readMint(response("solana-rpc", "getAccountInfo", { result: { value: { owner: "11111111111111111111111111111111", data: ["", "base64"] } } })).state, "not_a_mint");
+  assert.equal(readMint(response("solana-rpc", "getAccountInfo", { result: { value: { owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", data: { parsed: { type: "account", info: {} } } } } })).state, "not_a_mint");
+  assert.equal(readMint(response("solana-rpc", "getAccountInfo", null, 0)).state, "unknown");
+});
+
+test("one call returns a cited brief and bills the four model calls together", async () => {
+  const seen: UpstreamRequest[] = [];
+  const upstream = createTokenDueDiligenceUpstream({ model: model(GOOD, seen), prompts: PROMPTS, sources: sources() });
+  const body = await ask(upstream, MINT);
+  const text = contentOf(body);
+  assert.match(text, /^# Due diligence brief: Acme Protocol \(ACME\)/);
+  assert.match(text, /The price is \$0\.4221 \[M1\]/);
+  assert.match(text, /The deepest pool holds \$1,262,000 in reserve \[L3\]/);
+  assert.match(text, /Price and change are reported \[M1\] \[M2\]/);
+  assert.match(text, /- \[M1\] price: 0\.4221 USD\. Jupiter Price API v3 \/price\/v3/);
+  assert.match(text, /Sources: Jupiter Price API v3, DexScreener, Solana RPC, Jupiter Tokens API v2\./);
+  assert.doesNotMatch(text, /coingecko/i);
+  assert.deepEqual(body.usage, { prompt_tokens: 400, completion_tokens: 200, total_tokens: 600 });
+  assert.equal(seen.length, 4);
+  // Each call gets a share of the buyer's output limit; together they cannot pass it.
+  assert.ok(seen.reduce((n, r) => n + r.max_tokens, 0) <= 24000);
+  // A specialist sees only its own pack.
+  const marketPack = JSON.parse(seen.find((r) => r.messages[0]!.content === PROMPTS.market)!.messages[1]!.content) as { role: string; observations: Array<{ id: string }> };
+  assert.equal(marketPack.role, "market");
+  assert.ok(marketPack.observations.every((o) => o.id.startsWith("M")));
+});
+
+test("a statement whose number does not match its evidence is withheld, and so is a summary that adds a number", async () => {
+  const wrong = JSON.stringify({ findings: [{ text: "The price is $0.55 [M1].", claims: [{ observationId: "M1", value: 0.55, unit: "USD" }] }, { text: "Volume was $1,080,500 over 24 hours [M3].", claims: [{ observationId: "M3", value: 1080500, unit: "USD" }] }] });
+  const inventive = JSON.stringify({ summary: "Volume is reported [M3] and the token could reach $5 soon.", open_questions: [] });
+  const upstream = createTokenDueDiligenceUpstream({ model: model({ ...GOOD, market: wrong, composer: inventive }), prompts: PROMPTS, sources: sources() });
+  const brief = JSON.parse(contentOf(await ask(upstream, JSON.stringify({ mint: MINT, format: "json" })))) as Brief;
+  const market = brief.sections.find((s) => s.role === "market")!;
+  assert.deepEqual(market.findings.map((f) => f.status), ["withheld", "ok"]);
+  assert.match(market.findings[0]!.reasons.join(" "), /M1 is 0\.4221, claim says 0\.55/);
+  assert.equal(brief.summary.status, "withheld");
+  // The JSON answer carries every observation, cited or not.
+  assert.ok(brief.evidence.length > 20);
+  const text = contentOf(await ask(createTokenDueDiligenceUpstream({ model: model({ ...GOOD, market: wrong, composer: inventive }), prompts: PROMPTS, sources: sources() }), MINT));
+  assert.doesNotMatch(text, /0\.55/);
+  assert.doesNotMatch(text, /\$5 soon/);
+  assert.match(text, /Withheld \(1\)/);
+});
+
+test("a specialist cut off at its output limit says so, so the buyer knows to allow more output", async () => {
+  // A model that reasons before it writes can spend its whole share of max_tokens and stop mid-JSON (first devnet run, 13 Dec 2026).
+  const base = model(GOOD);
+  const cut: Upstream = {
+    async createChatCompletion(request) {
+      if (request.messages[0]!.content !== PROMPTS.liquidity) return base.createChatCompletion(request);
+      return { choices: [{ message: { role: "assistant", content: '{"findings": [{"text": "The deepest pool' }, finish_reason: "length" }], usage: { prompt_tokens: 100, completion_tokens: request.max_tokens } };
+    },
+  };
+  const text = contentOf(await ask(createTokenDueDiligenceUpstream({ model: cut, prompts: PROMPTS, sources: sources() }), MINT));
+  assert.match(text, /## Liquidity\n\nNot available: the answer was cut off at its output limit: allow more output tokens \(max_tokens\) and send the mint again\./);
+  assert.match(text, /The price is \$0\.4221/);
+});
+
+test("a provider can require more output room than the bare minimum, and refuses less before any work", async () => {
+  const seen: UpstreamRequest[] = [];
+  const upstream = createTokenDueDiligenceUpstream({ model: model(GOOD, seen), prompts: PROMPTS, sources: sources(), minMaxTokens: 24000 });
+  await assert.rejects(ask(upstream, MINT, 8000), (error: unknown) => error instanceof UpstreamRefusal && error.code === "max_tokens_too_low" && /at least 24000/.test(error.message));
+  assert.equal(seen.length, 0);
+  assert.match(contentOf(await ask(upstream, MINT, 24000)), /The price is \$0\.4221/);
+});
+
+test("a specialist that fails leaves its section marked not available; the rest of the brief still stands", async () => {
+  const upstream = createTokenDueDiligenceUpstream({ model: model({ ...GOOD, liquidity: "I cannot answer in JSON.", safety: new UpstreamError("the model answered with status 429", 429) }), prompts: PROMPTS, sources: sources() });
+  const body = await ask(upstream, MINT);
+  const text = contentOf(body);
+  assert.match(text, /## Liquidity\n\nNot available: the specialist's answer was not valid findings\./);
+  assert.match(text, /## Safety\n\nNot available: the model answered with status 429\./);
+  assert.match(text, /The price is \$0\.4221/);
+  // Three calls returned (market, liquidity, composer); the failed one reports no usage.
+  assert.deepEqual(body.usage, { prompt_tokens: 300, completion_tokens: 150, total_tokens: 450 });
+});
+
+test("nothing is reported as usage when the request is refused or no model call returns", async () => {
+  const calls: UpstreamRequest[] = [];
+  const make = (s: TokenSources, answers = GOOD as Partial<Record<keyof Prompts, string | Error>>) => createTokenDueDiligenceUpstream({ model: model(answers, calls), prompts: PROMPTS, sources: s });
+  const noMint = await refusal(ask(make(sources()), "Tell me about Jupiter"));
+  assert.ok(noMint instanceof UpstreamRefusal);
+  assert.deepEqual([noMint.status, noMint.code], [400, "mint_required"]);
+  const tooSmall = await refusal(ask(make(sources()), MINT, MIN_MAX_TOKENS - 1));
+  assert.ok(tooSmall instanceof UpstreamRefusal);
+  assert.equal(tooSmall.code, "max_tokens_too_low");
+  const missing = await refusal(ask(make(sources({ account: response("solana-rpc", "getAccountInfo", { result: { value: null } }) })), MINT));
+  assert.ok(missing instanceof UpstreamRefusal);
+  assert.deepEqual([missing.status, missing.code], [404, "mint_not_found"]);
+  const wallet = await refusal(ask(make(sources({ account: response("solana-rpc", "getAccountInfo", { result: { value: { owner: "11111111111111111111111111111111", data: ["", "base64"] } } }) })), MINT));
+  assert.ok(wallet instanceof UpstreamRefusal);
+  assert.equal(wallet.code, "not_a_mint");
+  const down = (source: SourceName, endpoint: string) => response(source, endpoint, null, 0);
+  const dark = await refusal(ask(make(sources({ price: down("jupiter", "/price/v3"), token: down("jupiter-tokens", "/tokens/v2/search"), dex: down("dexscreener", "/token-pairs"), account: down("solana-rpc", "getAccountInfo"), supply: down("solana-rpc", "getTokenSupply"), largest: down("solana-rpc", "getTokenLargestAccounts") })), MINT));
+  assert.ok(dark instanceof UpstreamRefusal);
+  assert.deepEqual([dark.status, dark.code], [503, "evidence_unavailable"]);
+  assert.equal(calls.length, 0, "no model call is made for a refused request");
+  const silent = await refusal(ask(make(sources(), {}), MINT));
+  assert.ok(silent instanceof UpstreamError && !(silent instanceof UpstreamRefusal));
+});
+
+test("a slow specialist is cut off in time for the composer to answer", async () => {
+  const slow: Upstream = {
+    createChatCompletion: (request) =>
+      request.messages[0]!.content === PROMPTS.safety
+        ? new Promise(() => {})
+        : model({ ...GOOD, composer: JSON.stringify({ summary: "Price and change are reported [M1] [M2].", open_questions: [] }) }).createChatCompletion(request),
+  };
+  const upstream = createTokenDueDiligenceUpstream({ model: slow, prompts: PROMPTS, sources: sources(), deadlineMs: 3_000 });
+  const text = contentOf(await ask(upstream, MINT));
+  assert.match(text, /## Safety\n\nNot available: the model did not answer in time\./);
+  assert.match(text, /## In short\n\nPrice and change are reported/);
+});
+
+test("billed input never passes the bound the buyer was quoted on", async () => {
+  const big: Upstream = { createChatCompletion: async () => ({ choices: [{ message: { content: GOOD.market } }], usage: { prompt_tokens: 50_000, completion_tokens: 10 } }) };
+  const upstream = createTokenDueDiligenceUpstream({ model: big, prompts: PROMPTS, sources: sources() });
+  const messages = [{ role: "system", content: "x".repeat(1000) }, { role: "user", content: MINT }];
+  const body = await upstream.createChatCompletion({ model: "m", messages, max_tokens: 24000 });
+  assert.equal((body.usage as { prompt_tokens: number }).prompt_tokens, 1000 + MINT.length);
+});
+
+test("a live source that fails or stalls answers as unavailable, without quoting its URL", async () => {
+  const rpcUrl = "https://rpc.example.com/?api-key=SECRET";
+  const failing = new HttpTokenSources({ rpcUrl, fetchImpl: (async () => { throw new Error(`connect failed ${rpcUrl}`); }) as typeof fetch });
+  const r = await failing.tokenSupply(MINT);
+  assert.deepEqual([r.status, r.error], [0, "request failed"]);
+  assert.doesNotMatch(JSON.stringify(r), /SECRET/);
+  const stalled = new HttpTokenSources({ rpcUrl, timeoutMs: 20, fetchImpl: (() => new Promise(() => {})) as typeof fetch });
+  assert.match((await stalled.jupiterPrice(MINT)).error!, /no answer within 20 ms/);
+  const rpcError = new HttpTokenSources({ rpcUrl, fetchImpl: (async () => new Response(JSON.stringify({ error: { code: -32602 } }), { status: 200 })) as typeof fetch });
+  assert.equal((await rpcError.mintAccount(MINT)).status, 502);
+  const seen: string[] = [];
+  const keyed = new HttpTokenSources({ rpcUrl, jupiterApiKey: "jk", fetchImpl: (async (url: string, init: RequestInit) => { seen.push(`${url} ${JSON.stringify(init.headers ?? {})}`); return new Response("{}", { status: 200 }); }) as unknown as typeof fetch });
+  await keyed.jupiterPrice(MINT);
+  await keyed.dexPairs(MINT);
+  assert.match(seen[0]!, /api\.jup\.ag\/price\/v3\?ids=.* \{"x-api-key":"jk"\}/);
+  assert.match(seen[1]!, /api\.dexscreener\.com\/token-pairs\/v1\/solana\/.* \{\}/);
+});
+
+// ---- The five listings in this project ----
+
+const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function base58(bytes: Uint8Array): string {
+  let n = BigInt(`0x${Buffer.from(bytes).toString("hex")}`);
+  let out = "";
+  while (n > 0n) {
+    out = ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  return out;
+}
+function wallet() {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const seed = privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32);
+  const pub = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  return { address: base58(pub), keypair: JSON.stringify([...seed, ...pub]) };
+}
+const pool: PgPool = { query: async () => ({ rows: [] }), connect: async () => { throw new Error("not in this test"); } };
+const TOKEN_NAMES = ["token-market", "token-liquidity", "token-safety", "brief-composer", "token-due-diligence"] as const satisfies readonly ProviderName[];
+const ROLE_PROMPTS = { TOKEN_MARKET_PROMPT: "Market instructions.", TOKEN_LIQUIDITY_PROMPT: "Liquidity instructions.", TOKEN_SAFETY_PROMPT: "Safety instructions.", BRIEF_COMPOSER_PROMPT: "Composer instructions." };
+function env(name: ProviderName, overrides: Record<string, string | undefined> = {}) {
+  const prefix = (PROVIDERS[name] as { prefix: string }).prefix;
+  const w = wallet();
+  return { PROVIDERS_PUBLIC_ORIGIN: "https://providers.example.com", OPENROUTER_API_KEY: "test", [`${prefix}_WALLET`]: w.address, [`${prefix}_KEYPAIR`]: w.keypair, ...ROLE_PROMPTS, ...overrides };
+}
+
+for (const name of TOKEN_NAMES) {
+  test(`${name} serves devnet only, on a free model, at the listed price`, () => {
+    const devnet = loadProvider(name, env(name), () => pool);
+    assert.ok(devnet.ok, devnet.ok ? "" : devnet.message);
+    const c = devnet.provider.config;
+    assert.equal(c.network, "solana-devnet");
+    assert.equal(c.publicUrl, `https://providers.example.com/${name}`);
+    assert.match(c.name, /^RAP /);
+    assert.match(c.model, /:free$/);
+    assert.deepEqual([c.terms.price.currency, c.terms.price.inputPerMillion, c.terms.price.outputPerMillion], ["USDC", "0.39", "1.56"]);
+    assert.equal(c.budgets.enabled, true);
+    assert.doesNotMatch(`${c.name} ${c.description}`, /coingecko/i);
+    const mainnet = loadProvider(name, env(name, { PROVIDERS_NETWORK: "mainnet" }), () => pool);
+    assert.equal(mainnet.ok, false);
+    assert.match((mainnet as { message: string }).message, /devnet only/);
+  });
+}
+
+test("the due-diligence provider needs all four role prompts and a model key, and prices the prompts into its quote", () => {
+  const name = "token-due-diligence";
+  for (const variable of Object.keys(ROLE_PROMPTS)) {
+    const loaded = loadProvider(name, env(name, { [variable]: undefined }), () => pool);
+    assert.equal(loaded.ok, false);
+    assert.match((loaded as { message: string }).message, new RegExp(variable));
+  }
+  const noKey = loadProvider(name, env(name, { OPENROUTER_API_KEY: undefined }), () => pool);
+  assert.equal(noKey.ok, false);
+  assert.match((noKey as { message: string }).message, /OPENROUTER_API_KEY/);
+  const loaded = loadProvider(name, env(name), () => pool);
+  assert.ok(loaded.ok, loaded.ok ? "" : loaded.message);
+  assert.equal(loaded.provider.config.systemPrompt, Object.values(ROLE_PROMPTS).join("\n\n"));
+  assert.ok(loaded.provider.config.terms.maxOutputTokens >= MIN_MAX_TOKENS);
+});

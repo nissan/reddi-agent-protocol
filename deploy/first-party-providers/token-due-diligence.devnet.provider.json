@@ -1,0 +1,48 @@
+{
+  "name": "RAP Token Due Diligence",
+  "description": "Send one Solana mint address and get a checked, cited brief on the token: market, liquidity and safety findings, a short summary and the evidence behind every figure. It gathers the evidence itself from Jupiter, DexScreener and Solana mainnet, and withholds any sentence whose numbers do not match the evidence it cites. One call makes four model calls and bills their tokens together. Not investment advice. This devnet practice listing runs on a free model, so answers can be slow.",
+  "network": "solana-devnet",
+  "wallet": "REPLACE_WITH_THE_TOKEN_DUE_DILIGENCE_WALLET",
+  "publicUrl": "https://REPLACE_WITH_THE_TOKEN_DUE_DILIGENCE_ADDRESS",
+  "model": "nvidia/nemotron-3.5-super-vl:free",
+  "upstream": {
+    "provider": "openai-compatible",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "apiKeyEnv": "OPENROUTER_API_KEY",
+    "timeoutMs": 270000,
+    "mock": false
+  },
+  "price": {
+    "currency": "USDC",
+    "inputPerMillion": "0.39",
+    "outputPerMillion": "1.56",
+    "maxOutputTokens": 24000
+  },
+  "capacity": {
+    "requestsPerMinute": 6,
+    "requestsPerDay": 40,
+    "cooldownSeconds": 120
+  },
+  "sessions": {
+    "file": ".rap-provider/token-due-diligence/sessions.jsonl"
+  },
+  "budgets": {
+    "enabled": true,
+    "acceptedJudges": [
+      "9Zv4HWNRt5WzSjBkbmJnGPtAT7vrcG8NxTzcd2iGF576"
+    ]
+  },
+  "listing": {
+    "appUrl": "https://app.agent-protocol.reddi.tech",
+    "capabilities": {
+      "taskTypes": [
+        "research",
+        "due-diligence",
+        "crypto"
+      ]
+    }
+  },
+  "systemPromptFile": "token-due-diligence.prompt.private.txt",
+  "keypairPath": "~/.config/solana/rap/token-due-diligence-devnet.json",
+  "replayFile": ".rap-provider/token-due-diligence/accepted.log"
+}
