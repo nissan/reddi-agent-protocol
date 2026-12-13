@@ -227,6 +227,7 @@ async function call(model, rest, key, network) {
   if (code === "provider_not_in_budget") stop(2, [...head, "Do not run this call again. Nothing was charged. If one of the models the message lists fits the task, ask your person before using it; otherwise tell your person."]);
   if (code === "budget_share_used" || code === "budget_share_too_small" || code === "provider_not_reserving") stop(2, [...head, "Do not run this call again. This provider can take no more. Tell your person; they may pick another model on this Budget."]);
   if (code === "budget_key_required" || code === "budget_key_invalid") stop(2, [...head, `The key is missing or not valid on ${network}. Tell your person to run the installer again (it asks for the key and the network). Never ask them to paste the key into chat.`]);
+  if (code === "budget_not_open" || code === "budget_closed" || code === "budget_settled") stop(2, [...head, "Do not run this call again. Nothing was charged. Tell your person this Budget pays no more calls; they can open a new one."]);
   stop(2, [...head, "Stop and tell your person. Do not retry in a loop."]);
 }
 

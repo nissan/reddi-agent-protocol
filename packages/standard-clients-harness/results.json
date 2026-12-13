@@ -1,0 +1,171 @@
+{
+  "recordedOn": "2026-12-13",
+  "provider": "@redditech/provider-kit 0.8.0 (this repository)",
+  "mode": "offline",
+  "versions": {
+    "@x402/core": "2.34.0",
+    "@x402/fetch": "2.34.0",
+    "@x402/svm": "2.34.0",
+    "@solana/pay-kit": "0.15.1",
+    "mppx": "0.22.14",
+    "@solana/kit": "8.6.0"
+  },
+  "rows": [
+    {
+      "id": "x402-fetch-exact",
+      "client": "@x402/fetch + @x402/svm",
+      "pays": "x402 version 2, exact",
+      "outcome": "not-understood",
+      "clientSaid": "threw: Failed to create payment payload: No network/scheme registered for x402 version: 2 which comply with the payment requirements. (the offer followed)",
+      "exchanges": [
+        {
+          "to": "provider",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "sent": [],
+          "status": 402,
+          "received": [
+            "payment-required",
+            "x402-request"
+          ]
+        }
+      ],
+      "otherHosts": []
+    },
+    {
+      "id": "x402-fetch-upto",
+      "client": "@x402/fetch + @x402/svm",
+      "pays": "x402 version 2, upto",
+      "outcome": "not-understood",
+      "clientSaid": "threw: Failed to create payment payload: No network/scheme registered for x402 version: 2 which comply with the payment requirements. (the offer followed)",
+      "exchanges": [
+        {
+          "to": "provider",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "sent": [],
+          "status": 402,
+          "received": [
+            "payment-required",
+            "x402-request"
+          ]
+        }
+      ],
+      "otherHosts": []
+    },
+    {
+      "id": "x402-fetch-v1-exact",
+      "client": "@x402/fetch + @x402/svm",
+      "pays": "x402 version 1, exact",
+      "outcome": "not-understood",
+      "clientSaid": "threw: Failed to create payment payload: No client registered for x402 version: 2",
+      "exchanges": [
+        {
+          "to": "provider",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "sent": [],
+          "status": 402,
+          "received": [
+            "payment-required",
+            "x402-request"
+          ]
+        }
+      ],
+      "otherHosts": []
+    },
+    {
+      "id": "pay-kit-x402",
+      "client": "@solana/pay-kit client",
+      "pays": "x402 (the version the provider asks in)",
+      "outcome": "not-understood",
+      "clientSaid": "threw: No network/scheme registered for x402 version: 2 which comply with the payment requirements. (the offer followed)",
+      "exchanges": [
+        {
+          "to": "provider",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "sent": [],
+          "status": 402,
+          "received": [
+            "payment-required",
+            "x402-request"
+          ]
+        }
+      ],
+      "otherHosts": []
+    },
+    {
+      "id": "pay-kit-mpp",
+      "client": "@solana/pay-kit client",
+      "pays": "MPP charge",
+      "outcome": "not-understood",
+      "clientSaid": "returned HTTP 402",
+      "exchanges": [
+        {
+          "to": "provider",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "sent": [],
+          "status": 402,
+          "received": [
+            "payment-required",
+            "x402-request"
+          ]
+        }
+      ],
+      "otherHosts": []
+    },
+    {
+      "id": "x402-fetch-rap-escrow",
+      "client": "@x402/fetch + RAP escrow scheme (@redditech/x402-solana)",
+      "pays": "x402 version 2, rap-escrow",
+      "outcome": "paid",
+      "clientSaid": "returned HTTP 200",
+      "exchanges": [
+        {
+          "to": "provider",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "sent": [],
+          "status": 402,
+          "received": [
+            "payment-required",
+            "x402-request"
+          ]
+        },
+        {
+          "to": "provider",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "sent": [
+            "payment-signature"
+          ],
+          "status": 200,
+          "received": [
+            "payment-response",
+            "x-reddi-provider-receipt"
+          ]
+        }
+      ],
+      "otherHosts": [],
+      "proof": [
+        {
+          "header": "payment-response",
+          "value": "eyJzdWNjZXNzIjp0cnVlLCJ0cmFuc2FjdGlvbiI6IjU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTUiLCJuZXR3b3JrIjoic29sYW5hOkV0V1RSQUJaYVlxNmlNZmVZS291UnUxNjZWVTJ4cWExIiwicGF5ZXIiOiJEdndmUTlKR010cEJQZ1I1MTdKcFRKcGljWUFuS2pGVmVTREZyd01zS2NyMyIsImFtb3VudCI6IjIwNCIsImV4dHJhIjp7InNldHRsZW1lbnQiOiJtZXRlcmVkLWVzY3JvdyIsImNoYXJnZWQiOiIwLjAwMDIwNCIsInJlZnVuZCI6IjAuMDAwMjk0IiwiZmVlIjoiMC4wMDAwMDUiLCJjdXJyZW5jeSI6IlVTREMifX0="
+        },
+        {
+          "header": "x-reddi-provider-receipt",
+          "value": "eyJyZWNlaXB0Ijp7InNjaGVtYVZlcnNpb24iOiJyZWRkaS5yZWNlaXB0LnYyIiwicHJvdmlkZXJJZCI6Ijc3aDNXVzFKVXRnd3BZM1luS2dYTXlZZFZycjZmRFg5ZkVnVlBINXpOWWFiIiwiZGVjbGFyZWRNb2RlbCI6InRlc3QvbW9kZWwtMSIsInJlcXVlc3RIYXNoIjoiYTZiZDE1NTNiZDRkM2UxZjczNmIxMGZkN2I5NjAzMmE3NTdkYTU0ZTI5YzliMTQyZmVkNjQ0YWEwZDA4ZmRhMiIsInJlc3BvbnNlSGFzaCI6ImQ0MGMzYmQzNzExNWRkMGE1MzBlMDdmNTcwN2Q2YzExNTRmY2I1MzliMDRjZTQyNzUwMGJmNjVhMTBkNTBjYjgiLCJwYXltZW50Ijp7Im5ldHdvcmsiOiJzb2xhbmEtZGV2bmV0IiwidHhTaWduYXR1cmUiOiI1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1IiwiY3VycmVuY3kiOiJVU0RDIiwibWludCI6IjR6TU1DOXNydDVSaTVYMTRHQWdYaGFIaWkzR25QQUVFUllQSmdaSkRuY0RVIiwiYW1vdW50IjoiMjA0IiwiZmVlIjp7ImFtb3VudCI6IjUiLCJ0cmVhc3VyeSI6IjVDc0J1VEJGS3UxMkpTczRDVWJtdjVNUjIxOFJZdE5tQW9RbUxmNXgzSHhlIn0sInBheWVyIjoiRHZ3ZlE5SkdNdHBCUGdSNTE3SnBUSnBpY1lBbktqRlZlU0RGcndNc0tjcjMiLCJzZXR0bGVtZW50IjoibWV0ZXJlZC1lc2Nyb3ciLCJtZXRlcmVkIjp7ImlucHV0VG9rZW5zIjoiMyIsIm91dHB1dFRva2VucyI6IjEzIiwibWF4QW1vdW50IjoiNDk4IiwicmVmdW5kZWQiOiIyOTQifX0sImlzc3VlZEF0IjoiMjAyNi0xMi0xM1QwOTo0OTowMi4zOTBaIn0sInByb29mIjp7InR5cGUiOiJlZDI1NTE5Iiwic2lnbmF0dXJlIjoiN0VmLzZZTlUyK2l0Z24yTVhyUWtBbnNxU1FDRklNRVNCWHJVU3VlcEdGbERlclhxZHNuUVNWbEFUWllXYklnTVFOd3N6aS9manNkQ0h0YTU5b2c5RFE9PSJ9fQ"
+        }
+      ]
+    }
+  ],
+  "manual": [
+    {
+      "id": "pay-cli",
+      "outcome": "Not run",
+      "note": "Needs a Mac with Touch ID and the pay CLI installed. Run: pay curl -i -X POST <provider>/v1/chat/completions -H 'content-type: application/json' -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Say hello.\"}]}'"
+    }
+  ]
+}
