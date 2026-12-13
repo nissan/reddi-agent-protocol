@@ -87,7 +87,7 @@ export async function budgetGate(
   input: { chain?: Pick<IncidentChain, "genesisHash">; key?: string; payer?: string; headers?: Record<string, string> } = {},
 ): Promise<Response | undefined> {
   const headers = input.headers ?? {};
-  if (route === "prepare" || route === "start") {
+  if (route === "prepare" || route === "start" || route === "qr_pay") {
     const problem = budgetOpenProblem(BUDGET_NETWORK);
     if (problem) {
       console.error(JSON.stringify({ source: "budget-gate", event: "budgets_not_open", network: BUDGET_NETWORK, problem }));

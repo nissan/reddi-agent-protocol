@@ -33,6 +33,10 @@ export async function POST(request: Request) {
           const tx = await connection.getTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
           return tx?.transaction.message.staticAccountKeys[0]?.toBase58() ?? null;
         },
+        async ownerOf(address: PublicKey) {
+          const account = await connection.getAccountInfo(address, "confirmed");
+          return account ? account.owner.toBase58() : null;
+        },
       },
     });
     if (!found.ok) return tryError(found.status, found.code, found.message);

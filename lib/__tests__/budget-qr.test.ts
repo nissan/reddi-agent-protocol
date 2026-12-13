@@ -16,7 +16,7 @@ import {
   BUDGET_QR_COMPUTE_UNITS,
   BUDGET_QR_FIND_GRACE_SECONDS,
   BUDGET_QR_TICKET_SECONDS,
-  budgetQrAgentSecret,
+  budgetQrClaimWindow,
   budgetQrEnabled,
   buildBudgetQrTransaction,
   findBudgetQr,
@@ -113,6 +113,21 @@ describe("Budget QR: prepare", () => {
     expect(prepared.expiresAt).toBe(Math.floor(NOW_MS / 1000) + BUDGET_QR_TICKET_SECONDS);
   });
 
+  it("gives each QR its own random key and puts only its hash in the ticket (security review A-04, B-05)", () => {
+    const one = prepare();
+    const two = prepare();
+    expect(one.agentSecret).not.toBe(two.agentSecret);
+    const ticket = openBudgetQrTicket(one.ticket, SECRET, "solana-devnet", PROGRAM, NOW_MS)!;
+    expect(ticket.agentKeySha256).toBe(createHash("sha256").update(one.agentSecret).digest("hex"));
+    expect(JSON.stringify(ticket)).not.toContain(one.agentSecret);
+  });
+
+  it("opens a ticket only for the network and program it was sealed for (security review A-06)", () => {
+    const { ticket } = prepare();
+    expect(openBudgetQrTicket(ticket, SECRET, "solana-mainnet-beta", PROGRAM, NOW_MS)).toBeUndefined();
+    expect(openBudgetQrTicket(ticket, SECRET, "solana-devnet", Keypair.generate().publicKey, NOW_MS)).toBeUndefined();
+  });
+
   it("refuses bad terms before any QR is made", () => {
     expect(prepareBudgetQr({ body: { ...body, providerIds: [] }, programId: PROGRAM, secret: SECRET, origin: ORIGIN, nowMs: NOW_MS, env: ENV })).toMatchObject({ ok: false, code: "providers_required" });
   });
@@ -124,12 +139,12 @@ describe("Budget QR: prepare", () => {
 
   it("opens only tickets it sealed, and not after they end", () => {
     const { ticket } = prepare();
-    expect(openBudgetQrTicket(ticket, SECRET, NOW_MS)).toBeDefined();
-    expect(openBudgetQrTicket(ticket, Buffer.from("another-secret-another-secret-another"), NOW_MS)).toBeUndefined();
+    expect(openBudgetQrTicket(ticket, SECRET, "solana-devnet", PROGRAM, NOW_MS)).toBeDefined();
+    expect(openBudgetQrTicket(ticket, Buffer.from("another-secret-another-secret-another"), "solana-devnet", PROGRAM, NOW_MS)).toBeUndefined();
     const raw = Buffer.from(ticket, "base64url");
     raw[20] ^= 1;
-    expect(openBudgetQrTicket(raw.toString("base64url"), SECRET, NOW_MS)).toBeUndefined();
-    expect(openBudgetQrTicket(ticket, SECRET, NOW_MS + BUDGET_QR_TICKET_SECONDS * 1000)).toBeUndefined();
+    expect(openBudgetQrTicket(raw.toString("base64url"), SECRET, "solana-devnet", PROGRAM, NOW_MS)).toBeUndefined();
+    expect(openBudgetQrTicket(ticket, SECRET, "solana-devnet", PROGRAM, NOW_MS + BUDGET_QR_TICKET_SECONDS * 1000)).toBeUndefined();
   });
 });
 
@@ -144,7 +159,7 @@ describe("Budget QR: the wallet's transaction (RAP-TUT-PAY-S1)", () => {
     expect(tx.feePayer?.equals(wallet)).toBe(true);
     const open = tx.instructions.find((ix) => ix.programId.equals(PROGRAM))!;
     expect(open.keys[0].pubkey.toBase58()).toBe(built.budget);
-    const ticket = openBudgetQrTicket(prepared.ticket, SECRET, NOW_MS)!;
+    const ticket = openBudgetQrTicket(prepared.ticket, SECRET, "solana-devnet", PROGRAM, NOW_MS)!;
     const last = open.keys[open.keys.length - 1];
     expect(last).toMatchObject({ isSigner: false, isWritable: false });
     expect(last.pubkey.toBase58()).toBe(ticket.reference);
@@ -189,6 +204,49 @@ describe("Budget QR: the wallet's transaction (RAP-TUT-PAY-S1)", () => {
     expect(again.budget).toBe(first.budget);
     const other = await scan(prepared.ticket, Keypair.generate().publicKey, d, c);
     expect(other).toMatchObject({ ok: false, code: "qr_used" });
+  });
+
+  it("claims a QR in one counter window for its whole life, whatever time it is made (security review A-02, B-03)", () => {
+    const life = BUDGET_QR_TICKET_SECONDS + BUDGET_QR_FIND_GRACE_SECONDS;
+    const start = Date.UTC(2026, 11, 13) / 1000 - 2 * life;
+    for (let issuedAt = start; issuedAt < start + 4 * life; issuedAt += 7) {
+      const w = budgetQrClaimWindow({ issuedAt, exp: issuedAt + BUDGET_QR_TICKET_SECONDS });
+      expect(w === 86_400 || w === 86_399).toBe(true);
+      expect(Math.floor(issuedAt / w)).toBe(Math.floor((issuedAt + life) / w));
+    }
+  });
+
+  it("refuses a second wallet even when the counter's windows would have turned over", async () => {
+    // A counter keyed by window start, as budget_rate_hit is: a claim must not reset inside the QR's life.
+    const hits = new Map<string, number>();
+    let clockS = 0;
+    const windowed: DurableCounter = async (bucket, windowSeconds, limit) => {
+      const key = `${bucket}|${Math.floor(clockS / windowSeconds)}`;
+      const n = (hits.get(key) ?? 0) + 1;
+      hits.set(key, n);
+      return n > limit ? 60 : 0;
+    };
+    // Made 2 minutes before midnight UTC, scanned by a second wallet 5 minutes later.
+    const madeMs = Date.UTC(2026, 11, 14) - 2 * 60_000;
+    const prepared = prepare(madeMs);
+    const d = { ...deps(), nowMs: madeMs };
+    clockS = madeMs / 1000;
+    expect((await scan(prepared.ticket, Keypair.generate().publicKey, d, windowed, madeMs)).ok).toBe(true);
+    clockS = madeMs / 1000 + 5 * 60;
+    expect(await scan(prepared.ticket, Keypair.generate().publicKey, { ...d, nowMs: madeMs + 5 * 60_000 }, windowed, madeMs + 5 * 60_000)).toMatchObject({ ok: false, code: "qr_used" });
+  });
+
+  it("lets the same wallet's second request through when the first one's claim is already counted", async () => {
+    const prepared = prepare();
+    const wallet = Keypair.generate().publicKey;
+    const d = deps();
+    const first = await scan(prepared.ticket, wallet, d, counter());
+    if (!first.ok) throw new Error(first.message);
+    // A fresh counter that says "claimed": the record from the first request is in the store.
+    const claimed: DurableCounter = async () => 60;
+    const again = await scan(prepared.ticket, wallet, d, claimed);
+    expect(again.ok && again.budget).toBe(first.budget);
+    expect(await scan(prepared.ticket, Keypair.generate().publicKey, d, claimed)).toMatchObject({ ok: false, code: "qr_used" });
   });
 
   it("refuses once the Budget is open, even to the same wallet", async () => {
@@ -310,13 +368,17 @@ describe("Budget QR: the signer holds the record to the address (RAP-TUT-PAY-S3,
 });
 
 describe("Budget QR: the page finds its Budget (RAP-TUT-PAY-S1)", () => {
-  function chainWith(txs: { signature: string; err?: unknown; payer: string | null }[]): BudgetQrChain {
+  /** `opened`: the Budget addresses that exist on chain under RAP's program. */
+  function chainWith(txs: { signature: string; err?: unknown; payer: string | null }[], opened: string[] = []): BudgetQrChain {
     return {
       async getSignaturesForAddress() {
         return txs.map((t) => ({ signature: t.signature, err: t.err ?? null }));
       },
       async feePayerOf(signature) {
         return txs.find((t) => t.signature === signature)?.payer ?? null;
+      },
+      async ownerOf(address) {
+        return opened.includes(address.toBase58()) ? PROGRAM.toBase58() : null;
       },
     };
   }
@@ -328,22 +390,31 @@ describe("Budget QR: the page finds its Budget (RAP-TUT-PAY-S1)", () => {
     const built = await scan(prepared.ticket, wallet, d);
     if (!built.ok) throw new Error(built.message);
     expect(await findBudgetQr({ token: prepared.ticket, programId: PROGRAM, secret: SECRET, chain: chainWith([]), nowMs: NOW_MS, env: ENV })).toEqual({ ok: true, state: "waiting" });
-    const found = await findBudgetQr({ token: prepared.ticket, programId: PROGRAM, secret: SECRET, chain: chainWith([{ signature: "failed", err: { x: 1 }, payer: wallet.toBase58() }, { signature: "s1", payer: wallet.toBase58() }]), nowMs: NOW_MS + 60_000, env: ENV });
+    const found = await findBudgetQr({ token: prepared.ticket, programId: PROGRAM, secret: SECRET, chain: chainWith([{ signature: "failed", err: { x: 1 }, payer: wallet.toBase58() }, { signature: "s1", payer: wallet.toBase58() }], [built.budget]), nowMs: NOW_MS + 60_000, env: ENV });
     expect(found).toEqual({ ok: true, state: "found", id: built.id, budget: built.budget, payer: wallet.toBase58() });
     // Still found a little after the QR ends; not long after.
     const late = NOW_MS + (BUDGET_QR_TICKET_SECONDS + BUDGET_QR_FIND_GRACE_SECONDS) * 1000 + 1;
     expect(await findBudgetQr({ token: prepared.ticket, programId: PROGRAM, secret: SECRET, chain: chainWith([{ signature: "s1", payer: wallet.toBase58() }]), nowMs: late, env: ENV })).toMatchObject({ ok: false, code: "qr_expired" });
   });
 
-  it("derives the same agent secret the page was given", () => {
+  it("is not fooled by a stranger's transaction naming the reference, landed before or after the payer's open (security review A-03, B-02)", async () => {
     const prepared = prepare();
-    const ticket = openBudgetQrTicket(prepared.ticket, SECRET, NOW_MS)!;
-    expect(budgetQrAgentSecret(ticket.id, SECRET)).toBe(prepared.agentSecret);
+    const wallet = Keypair.generate().publicKey;
+    const d = deps();
+    const built = await scan(prepared.ticket, wallet, d);
+    if (!built.ok) throw new Error(built.message);
+    const stranger = Keypair.generate().publicKey.toBase58();
+    const find = (chain: BudgetQrChain) => findBudgetQr({ token: prepared.ticket, programId: PROGRAM, secret: SECRET, chain, nowMs: NOW_MS + 60_000, env: ENV });
+    // Newest first: the stranger's transaction lands just after the payer's open.
+    expect(await find(chainWith([{ signature: "junk", payer: stranger }, { signature: "s1", payer: wallet.toBase58() }], [built.budget]))).toEqual({ ok: true, state: "found", id: built.id, budget: built.budget, payer: wallet.toBase58() });
+    // The payer's wallet named the reference but no Budget is open at the address: keep waiting.
+    expect(await find(chainWith([{ signature: "s1", payer: wallet.toBase58() }]))).toEqual({ ok: true, state: "waiting" });
+    expect(await find(chainWith([{ signature: "junk", payer: stranger }]))).toEqual({ ok: true, state: "waiting" });
   });
 });
 
 describe("Budget QR: open limits", () => {
-  it("counts a pending QR record in the total but not in the wallet's own slots, so a stranger cannot fill them", async () => {
+  it("counts a QR record only once its Budget is open, so a stranger cannot fill a wallet's slots or the network's (security review A-05, B-04)", async () => {
     const wallet = Keypair.generate().publicKey;
     const d = deps();
     const env = { BUDGET_MAX_OPEN_PER_PAYER: "1" };
@@ -351,6 +422,7 @@ describe("Budget QR: open limits", () => {
     const built = await scan(prepare().ticket, wallet, d);
     if (!built.ok) throw new Error(built.message);
     expect(await openBudgetRoom({ store: d.store, network: "solana-devnet", payer: wallet.toBase58(), env })).toBeUndefined();
+    expect(await openBudgetRoom({ store: d.store, network: "solana-devnet", payer: wallet.toBase58(), env: { BUDGET_MAX_OPEN_RELAY: "1" } })).toBeUndefined();
     const record = (await d.store.byId(built.id))!;
     await d.store.update({ ...record, status: "open", version: record.version + 1 });
     expect(await openBudgetRoom({ store: d.store, network: "solana-devnet", payer: wallet.toBase58(), env })).toMatchObject({ code: "payer_budgets_full" });
