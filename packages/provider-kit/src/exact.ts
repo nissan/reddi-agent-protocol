@@ -240,6 +240,8 @@ export interface ExactPaymentRecord {
    */
   status: "paid" | "served" | "refunded" | "owed" | "unconfirmed" | "void";
   refundTransaction?: string;
+  /** The rail the payment came by, when it is not `x402-exact` (`mpp-charge`). */
+  rail?: string;
   atMs: number;
 }
 

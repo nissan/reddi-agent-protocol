@@ -5,7 +5,9 @@ import { Readable } from "node:stream";
 import { createProviderChain, type ProviderChain } from "./chain.js";
 import { tokenTerms, type ProviderConfig } from "./config.js";
 import { createProviderHandler } from "./handler.js";
-import { FileExactJournal, referenceExactSettler, type ExactSettler } from "./exact.js";
+import { EXACT_OFFER_SECONDS, FileExactJournal, referenceExactSettler, type ExactSettler } from "./exact.js";
+import { Connection } from "@solana/web3.js";
+import { referenceMppChargeDesk, type MppChargeDesk, type MppSignatureStatus } from "./mpp-charge.js";
 import { SOLANA_GENESIS_HASHES, solanaCaip2 } from "@redditech/x402-solana";
 import { loadProviderKey } from "./keys.js";
 import { FileReplayStore } from "./replay.js";
@@ -135,9 +137,33 @@ export async function startProvider(config: ProviderConfig, options: { log?: (ev
       return { ok: false, message: error instanceof Error ? `payments.exact: ${error.message}` : "standard exact payments could not be set up" };
     }
   }
-  const handler = createProviderHandler(config, { chain, upstream: media?.upstream ?? upstreamFor(config), ...(media ? { media } : {}), replayStore, pendingSettles, ...(sessions ? { sessions } : {}), ...(budgetSlices ? { budgetSlices } : {}), ...(exact ? { exact: exact.settler, exactJournal: exact.journal } : {}), signMessage: key.key.signMessage, log: options.log });
+  // MPP charge payments, only when switched on: pay-kit's server code runs here with this wallet as fee payer.
+  let mppCharge: MppChargeDesk | undefined;
+  let directJournal: FileExactJournal | undefined = exact?.journal;
+  if (config.mppCharge.enabled) {
+    try {
+      const network = config.network === "solana-mainnet-beta" ? "mainnet" : "devnet";
+      directJournal ??= new FileExactJournal(config.exact.file);
+      const connection = new Connection(config.rpcUrl, "confirmed");
+      const signatureStatus = async (signature: string): Promise<MppSignatureStatus> => {
+        const status = (await connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
+        if (!status) return "missing";
+        if (status.err) return "failed";
+        // Not yet confirmed counts as not seen: it is looked at again.
+        return status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized" ? "landed" : "missing";
+      };
+      mppCharge = await referenceMppChargeDesk({ secretKey: key.key.keypair.secretKey, rpcUrl: config.rpcUrl, network, publicUrl: config.publicUrl, signatureStatus, offerSeconds: EXACT_OFFER_SECONDS });
+    } catch (error) {
+      sessionStore?.close();
+      budgetSlices?.close();
+      pendingSettles.close();
+      replayStore.close();
+      return { ok: false, message: error instanceof Error ? `payments.mppCharge: ${error.message}` : "MPP charge payments could not be set up" };
+    }
+  }
+  const handler = createProviderHandler(config, { chain, upstream: media?.upstream ?? upstreamFor(config), ...(media ? { media } : {}), replayStore, pendingSettles, ...(sessions ? { sessions } : {}), ...(budgetSlices ? { budgetSlices } : {}), ...(exact ? { exact: exact.settler } : {}), ...(directJournal ? { exactJournal: directJournal } : {}), ...(mppCharge ? { mppCharge } : {}), signMessage: key.key.signMessage, log: options.log });
   // An exact payment taken before a stop and never answered goes back to its payer.
-  if (exact) void handler.refundUnservedExact().then((done) => { if (done.length > 0) options.log?.({ event: "exact_unserved_refunds", done }); }).catch(() => undefined);
+  if (exact || mppCharge) void handler.refundUnservedExact().then((done) => { if (done.length > 0) options.log?.({ event: "exact_unserved_refunds", done }); }).catch(() => undefined);
   const server = serve(handler, config.publicUrl);
   // Settles idle sessions, closing ones, and any near its refund window, including those restored above,
   // and looks again at single-call settles whose outcome was not known.
