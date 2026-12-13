@@ -13,8 +13,24 @@ One Vercel project serving RAP's own providers (#832) through `@redditech/provid
 | `/build-plan` | RAP Build Plan (from the reddiagent-lab Firefly brief) | `deploy/first-party-providers/build-plan.<network>.provider.json` |
 | `/research` | RAP Research (from the reddiagent-lab Archie brief; web search on mainnet) | `deploy/first-party-providers/research.<network>.provider.json` |
 | `/cost-estimate` | RAP Cost Estimate (from the reddiagent-lab Becky brief; web search on mainnet) | `deploy/first-party-providers/cost-estimate.<network>.provider.json` |
+| `/token-due-diligence` | RAP Token Due Diligence: one Solana mint in, a checked and cited brief out (devnet only for now) | `deploy/first-party-providers/token-due-diligence.devnet.provider.json`, `lib/token-dd/` |
+| `/token-market`, `/token-liquidity`, `/token-safety`, `/brief-composer` | The four specialist roles of that brief, for a buyer that brings its own evidence pack (devnet only for now) | `deploy/first-party-providers/<name>.devnet.provider.json` |
 
 The AUDD prices are the USDC prices at about 1.55 AUDD to the US dollar (30 November 2026), rounded. Each AUDD provider has its own wallet and key (`HUMANISER_AUDD_WALLET`, `HUMANISER_AUDD_KEYPAIR` and so on), so it registers as its own listing priced in AUDD and the judge can hold its receipts to that price; it uses the prompt of the provider it prices (`HUMANISER_PROMPT`). It has its own capacity limits, apart from the USDC provider's. On devnet these paths answer 503. The launch Budget bonus is for USDC Budgets only. The SOL providers work the same way (`HUMANISER_SOL_WALLET` and so on), at about 72 US dollars to 1 SOL (1 December 2026), rounded; a SOL provider takes no per-call lock and no session, only slices of Budgets locked in SOL, and is paid to its wallet.
+
+## Token due diligence (ported from Reddi-REDD)
+
+These five came from the Reddi-REDD hackathon entry (github.com/nissan/reddi-redd), with its paid market-data key removed. `/token-due-diligence` takes one Solana mint address (as text, or `{"mint": "<address>", "format": "json"}` for a structured answer) and:
+
+1. reads the evidence from free, keyless sources: Jupiter Price API v3 and Tokens API v2, DexScreener's pools for the token, and the mint account, supply and largest token accounts over Solana mainnet RPC (`lib/token-dd/sources.ts`, `packs.ts`). A figure a source did not give is reported as not available with the reason, never guessed;
+2. asks the model once per role (market, liquidity, safety), each seeing only its own evidence pack, then once more to compose a summary;
+3. withholds every sentence whose numbers do not match the value, unit and mint of the observation it cites (`lib/token-dd/claims.ts`), and lists the evidence behind the rest.
+
+One call bills the tokens of its four model calls together. A request with no mint, an address that is not a token mint, or a moment when no source or model answers is refused and charges nothing. The evidence is always read from Solana mainnet, whichever network the provider is paid on. The four role listings take the same packs directly: `{role, asset, observations}` for the three analysts and `{asset, plan, sections}` for the composer.
+
+Costs: the data sources are free. On devnet every one of these listings must name a free model (an id ending in `:free`), or it refuses to start, so devnet never spends on a model. They have no mainnet config yet: a mainnet listing is added once the model's rate is read and priced at cost x 1.30, and the same applies to any paid data source added later.
+
+Settings: `TOKEN_MARKET_PROMPT`, `TOKEN_LIQUIDITY_PROMPT`, `TOKEN_SAFETY_PROMPT` and `BRIEF_COMPOSER_PROMPT` serve both the four role listings and the due-diligence listing, which has no prompt of its own; each listing has its own `<NAME>_WALLET` and `<NAME>_KEYPAIR`. `TOKEN_DD_RPC_URL` (Sensitive: it carries the RPC key) is the Solana mainnet RPC for the evidence; without it the public RPC is used, which rate-limits the holder scan. `JUPITER_API_KEY` is optional and only raises Jupiter's keyless rate limit. The buyer's quote bounds input at one token per byte of the four prompts plus the request; evidence beyond that bound is not billed.
 
 Each path is a full provider: `/<name>/v1/chat/completions`, `/<name>/.well-known/reddi-agent.json`, its ADL and so on. Every instance shares one Postgres database (the `provider_kit` schema), so a lock pays for one call however many instances are running. Vercel Cron calls `/api/sweep` every minute to look again at settles whose outcome was not known.
 
