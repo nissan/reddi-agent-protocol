@@ -11,6 +11,7 @@ import { PublicKey } from "@solana/web3.js";
 import { baseUnitsToDecimal, DEFAULT_MAX_OUTPUT_TOKENS, directPaymentCurrency, ESCROW_DEVNET_MINTS, ESCROW_MAINNET_MINTS, providerMeteredTerms, tokenCostBaseUnits, type MeteredTerms } from "@redditech/x402-solana";
 import { MIN_ANSWER_TOKENS, type ClaudeEffort, type ClaudeThinking, type WebSearchConfig } from "./upstream.js";
 import type { CapacityLimits } from "./capacity.js";
+import { mediaPrice, parseMediaConfig, type MediaConfig } from "./media-config.js";
 import { DEFAULT_BUSY_CACHE_MS, DEFAULT_BUSY_TIMEOUT_MS, type BusyCheckConfig } from "./busy.js";
 import { DECISION_TOKENS_PER_UNIT, parseDecisionConfig, perDecisionToOutputPerMillion, type DecisionConfig } from "./decision.js";
 
@@ -74,7 +75,8 @@ export interface ProviderConfigFile {
   publicUrl: string;
   /** The model this provider declares it serves. Receipts name it. */
   model: string;
-  upstream: {
+  /** The chat model behind the provider. A media provider (`media`) leaves it out: its model is named in `media.adapter`. */
+  upstream?: {
     /** "openai-compatible" (the default) calls `baseUrl`; "anthropic" calls Claude through the Anthropic API. */
     provider?: string;
     /** An OpenAI-compatible base URL, for example https://openrouter.ai/api/v1 or http://localhost:11434/v1. */
@@ -111,10 +113,14 @@ export interface ProviderConfigFile {
   };
   price: {
     currency: string;
-    /** Decimal price per million input and output tokens, in `currency`. Left out for a decision provider. */
+    /** Decimal price per million input and output tokens, in `currency`. A media provider gives `perSecond` or `perImage` instead; left out for a decision provider. */
     inputPerMillion?: string;
     outputPerMillion?: string;
     maxOutputTokens?: number;
+    /** A speech or video provider (`media`): the price of one second of what it makes, such as "0.02". */
+    perSecond?: string;
+    /** An image provider (`media`): the price of one image, such as "0.015". */
+    perImage?: string;
     /**
      * With `decision`: the price of one valid answer, as a decimal in
      * `currency` (for example "0.0002"), whatever the input's length. It
@@ -132,6 +138,21 @@ export interface ProviderConfigFile {
      * unit; it does not change how calls are metered or settled.
      */
     outputUnit?: { unit: string; tokensPerUnit: number };
+  };
+  /**
+   * Sells speech, images or video instead of chat (see `./media`): `kind`
+   * ("speech", "image" or "video"), the `adapter` that makes it
+   * (`openai-speech`, `openai-images` or, on devnet, `mock`), `limits` on a
+   * job, where `results` are kept and for how long, and a `refuse` list of
+   * words the provider will not take. Priced with `price.perSecond` or
+   * `price.perImage`. Jobs take text only.
+   */
+  media?: {
+    kind: string;
+    adapter: Record<string, unknown>;
+    limits?: { maxSeconds?: number; maxCount?: number; maxPromptChars?: number; maxFileMb?: number; jobTimeoutSeconds?: number; jobsPerBudget?: number; uncollectedPerBudget?: number; maxQueued?: number; minCharsPerSecond?: number };
+    results?: { dir?: string; keepHours?: number; linkHours?: number; maxStorageMb?: number };
+    refuse?: string[];
   };
   /**
    * Decision mode, off unless set: the model answers from a fixed set and each
@@ -273,6 +294,8 @@ export interface ProviderConfig {
   terms: ProviderTerms;
   /** What one output unit is, when the provider counts output in units of what it makes. */
   outputUnit?: AdlOutputUnit;
+  /** Set for a provider that sells speech, images or video. */
+  media?: MediaConfig;
   /** Decision mode: the answers this provider can give, each sold at one price. Paid from Budgets only. */
   decision?: DecisionConfig;
   /** True while the price currency is in the paused list: no new locks are taken. */
@@ -383,7 +406,15 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const model = text(file.model);
   if (!model || model.length > 200) errors.push("model: name the model this provider serves");
 
-  const upstreamRaw = isRecord(file.upstream) ? file.upstream : {};
+  // A media provider's model is named in media.adapter: it has no chat model, system prompt or sessions.
+  const hasMedia = file.media !== undefined;
+  if (hasMedia) {
+    if (file.upstream !== undefined) errors.push("upstream: a media provider has no chat model; name its model server in media.adapter");
+    if (file.systemPrompt !== undefined || file.systemPromptFile !== undefined) errors.push("systemPrompt: a media provider has no system prompt");
+    if (isRecord(file.sessions) && file.sessions.enabled === true) errors.push("sessions.enabled: a media provider is paid from Budgets, or one lock a job; it has no sessions");
+  }
+  const media = hasMedia ? parseMediaConfig(file.media, { network, model, env, isServiceUrl: (value) => serviceUrl(value, { allowHttpAnywhere: true }) !== undefined }, errors) : undefined;
+  const upstreamRaw = !hasMedia && isRecord(file.upstream) ? file.upstream : {};
   const mock = upstreamRaw.mock === true;
   const upstreamProvider = text(upstreamRaw.provider) || "openai-compatible";
   if (upstreamProvider !== "openai-compatible" && upstreamProvider !== "anthropic") errors.push('upstream.provider: must be "openai-compatible" or "anthropic"');
@@ -394,7 +425,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const thinking = text(upstreamRaw.thinking);
   if (thinking && (!claude || (thinking !== "adaptive" && thinking !== "off"))) errors.push('upstream.thinking: only for the anthropic provider, "adaptive" or "off"');
   // A model on the operator's own network may be plain http; the key is then the operator's concern.
-  if (!mock && !claude && !serviceUrl(baseUrl, { allowHttpAnywhere: true })) errors.push('upstream.baseUrl: must be an OpenAI-compatible base URL such as "https://openrouter.ai/api/v1", or set upstream.mock to true');
+  if (!hasMedia && !mock && !claude && !serviceUrl(baseUrl, { allowHttpAnywhere: true })) errors.push('upstream.baseUrl: must be an OpenAI-compatible base URL such as "https://openrouter.ai/api/v1", or set upstream.mock to true');
   const apiKeyEnv = text(upstreamRaw.apiKeyEnv) || "UPSTREAM_API_KEY";
   if (!/^[A-Z_][A-Z0-9_]*$/.test(apiKeyEnv)) errors.push("upstream.apiKeyEnv: must be the name of an environment variable");
   const timeoutMs = upstreamRaw.timeoutMs === undefined ? 120_000 : Number(upstreamRaw.timeoutMs);
@@ -430,7 +461,16 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
     }
   }
 
-  const priceRaw = isRecord(file.price) ? file.price : {};
+  const priceGiven: Record<string, unknown> = isRecord(file.price) ? file.price : {};
+  // A media provider's plain price becomes the per-token price everything below works with.
+  let priceRaw = priceGiven;
+  if (hasMedia) {
+    const plain = media ? mediaPrice(media.kind, priceGiven, errors) : undefined;
+    priceRaw = { currency: priceGiven.currency, inputPerMillion: "0", outputPerMillion: plain?.outputPerMillion ?? "1", ...(plain ? { outputUnit: plain.outputUnit } : {}), maxOutputTokens: media?.maxUnits ?? 1 };
+  } else {
+    if (priceGiven.perSecond !== undefined) errors.push("price.perSecond: only for a speech or video provider (media)");
+    if (priceGiven.perImage !== undefined) errors.push("price.perImage: only for an image provider (media)");
+  }
   const currency = text(priceRaw.currency);
   const programId = text(file.programId) || DEFAULT_ESCROW_PROGRAM_ID;
   if (!isAddress(programId)) errors.push("programId: must be a Solana address");
@@ -561,6 +601,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   let decision: DecisionConfig | undefined;
   let price = { inputPerMillion: text(priceRaw.inputPerMillion), outputPerMillion: text(priceRaw.outputPerMillion), maxOutputTokens: priceRaw.maxOutputTokens };
   if (file.decision !== undefined) {
+    if (file.media !== undefined) errors.push("decision: a provider sells media jobs or decisions, not both; run two providers");
     decision = parseDecisionConfig(file.decision, errors);
     const perDecision = text(priceRaw.perDecision);
     const decimals = directPaymentCurrency(currency)?.decimals ?? 6;
@@ -627,7 +668,8 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   if (!Number.isSafeInteger(maxPayerAccountsPerDay) || maxPayerAccountsPerDay < 0 || maxPayerAccountsPerDay > 1_000) errors.push("budgets.maxPayerAccountsPerDay: must be a whole number from 0 to 1000");
   const minReservationText = budgetsRaw?.minReservation === undefined ? "0.10" : text(budgetsRaw.minReservation);
   if (!/^\d{1,9}(\.\d{1,9})?$/.test(minReservationText) || Number(minReservationText) <= 0) errors.push("budgets.minReservation: must be a positive decimal amount in the price currency");
-  const reserveCalls = budgetsRaw?.reserveCalls === undefined ? 10 : Number(budgetsRaw.reserveCalls);
+  // A media job's calls each allow the whole job's worst case, so ten of them would ask a buyer for a large slice: two cover a job.
+  const reserveCalls = budgetsRaw?.reserveCalls === undefined ? (file.media !== undefined ? 2 : 10) : Number(budgetsRaw.reserveCalls);
   if (!Number.isSafeInteger(reserveCalls) || reserveCalls < 1 || reserveCalls > 1_000) errors.push("budgets.reserveCalls: must be a whole number from 1 to 1000");
   const minOpenMinutes = budgetsRaw?.minOpenMinutes === undefined ? 60 : Number(budgetsRaw.minOpenMinutes);
   if (!Number.isSafeInteger(minOpenMinutes) || minOpenMinutes < 10 || minOpenMinutes > 10_080) errors.push("budgets.minOpenMinutes: must be a whole number from 10 to 10080");
@@ -681,6 +723,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       },
       terms,
       ...(outputUnit ? { outputUnit } : {}),
+      ...(media ? { media } : {}),
       ...(decision ? { decision } : {}),
       paused: pausedCurrencies.includes(currency),
       pausedCurrencies,
@@ -707,6 +750,23 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
 /** A starting config for `rap-provider init`. Mock upstream, devnet, USDC. */
 /** The Solana CLI's default keypair, which `init` points at until the operator names a dedicated provider key. */
 export const SOLANA_CLI_DEFAULT_KEY = "~/.config/solana/id.json";
+
+/** A starting config for `rap-provider init --media <kind>`: the mock adapter, devnet, USDC, Budgets on. */
+export function exampleMediaConfig(wallet: string, kind: "speech" | "image" | "video"): ProviderConfigFile {
+  const what = { speech: "Reads a script aloud.", image: "Makes images from a text prompt.", video: "Makes short video clips from a text prompt." }[kind];
+  return {
+    name: `My ${kind} provider`,
+    description: `${what} Describe the model and what it is good at.`,
+    network: "solana-devnet",
+    wallet,
+    publicUrl: `http://localhost:${DEFAULT_PORT}`,
+    model: `my-${kind}-model`,
+    price: { currency: "USDC", ...(kind === "image" ? { perImage: "0.015" } : { perSecond: kind === "speech" ? "0.02" : "0.10" }) },
+    media: { kind, adapter: { type: "mock" }, limits: kind === "image" ? { maxCount: 4 } : { maxSeconds: kind === "speech" ? 60 : 5 }, results: { keepHours: 24 } },
+    budgets: { enabled: true },
+    keypairPath: SOLANA_CLI_DEFAULT_KEY,
+  };
+}
 
 export function exampleConfig(wallet: string): ProviderConfigFile {
   return {

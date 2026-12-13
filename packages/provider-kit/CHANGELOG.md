@@ -2,6 +2,12 @@
 
 All notable changes to this package are documented here. Dates are AEST.
 
+## Unreleased
+
+### Added
+
+- Sell speech, images or video without writing a gateway (#1418). A `media` section (`kind`: `speech`, `image` or `video`; `adapter`: `openai-speech`, `openai-images` or `mock`) turns the provider into a media desk. A buyer sends the usual paid chat call with one JSON instruction: `start` and `status` (charged 0), `collect` (charged once, on the length or image count the kit measured in the file), or `run` for a short job in one call, the only one a single lock can pay; the others are paid from a pooled Budget. The buyer's maximum is the start call's `max_tokens`; a collect that allows less than the result costs is refused, not discounted. A task answers only to the Budget that started it. Results stay on the provider's disk and are served at `/v1/media/<task>/<file>` through signed links that expire (24 hours by default, 7 days at most), as downloads only. `price.perSecond` and `price.perImage` set the price and are stated in the ADL as an output unit (1 token = 1 ms or 1 image). Limits bound length, count, file size, job time, jobs and uncollected results per Budget, the queue and disk use. A media provider's `budgets.reserveCalls` defaults to 2 (10 for chat), so the slice it asks a Budget for fits a job. Text prompts only. A page listed in `cors.allowOrigins` may fetch a result file, whole or in ranges, and read its length (the preflight now allows `range` and `HEAD`). `rap-provider init --media <kind>` writes a starter config and `doctor` runs one unpaid test job and checks a signed link. Not for the serverless build, sessions or mainnet mock. Payment, settle and receipt code is unchanged: the handler now tells the upstream which verified lock, session or Budget pays (`UpstreamRequest.caller`), and passes an upstream's own refusal (`UpstreamRefusal`) to the buyer uncharged.
+
 ## 0.8.0 — 2026-12-11
 
 ### Added
