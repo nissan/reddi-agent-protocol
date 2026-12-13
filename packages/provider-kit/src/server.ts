@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { Readable } from "node:stream";
 import { createProviderChain, type ProviderChain } from "./chain.js";
 import { tokenTerms, type ProviderConfig } from "./config.js";
-import { createProviderHandler } from "./handler.js";
+import { createProviderHandler, paidCallTimeoutMs } from "./handler.js";
 import { EXACT_OFFER_SECONDS, FileExactJournal, referenceExactSettler, type ExactSettler } from "./exact.js";
 import { FileUptoJournal, referenceUptoDesk, type UptoDesk } from "./upto.js";
 import { Connection } from "@solana/web3.js";
@@ -168,8 +168,8 @@ export async function startProvider(config: ProviderConfig, options: { log?: (ev
   if (config.upto.enabled) {
     try {
       const journal = new FileUptoJournal(config.upto.file);
-      // A channel is offered for the model's longest answer plus three minutes. The facilitator refuses a longer one.
-      const desk = await referenceUptoDesk({ secretKey: key.key.keypair.secretKey, rpcUrl: config.rpcUrl, caip2: solanaCaip2(config.genesisHash ?? SOLANA_GENESIS_HASHES[config.network]), maxChannelLifetimeSeconds: Math.ceil(config.upstream.timeoutMs / 1000) + 240 });
+      // A channel is offered for the longest paid call (the model's time limit, or a media provider's one-call job limit) plus three minutes. The facilitator refuses a longer one.
+      const desk = await referenceUptoDesk({ secretKey: key.key.keypair.secretKey, rpcUrl: config.rpcUrl, caip2: solanaCaip2(config.genesisHash ?? SOLANA_GENESIS_HASHES[config.network]), maxChannelLifetimeSeconds: Math.ceil(paidCallTimeoutMs(config) / 1000) + 240 });
       upto = { desk, journal };
     } catch (error) {
       sessionStore?.close();

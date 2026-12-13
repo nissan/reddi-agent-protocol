@@ -17,8 +17,9 @@ export interface UpstreamMessage {
  * single-call lock (the escrow and the slot it was locked in).
  */
 export interface UpstreamCaller {
-  payment: "budget" | "session" | "lock";
-  /** The Budget's address, or the lock's escrow. */
+  /** "direct": a standard payment (x402 exact, x402 upto, MPP charge), which names only its payer. */
+  payment: "budget" | "session" | "lock" | "direct";
+  /** The Budget's address, the lock's escrow, or the payer of a standard payment. */
   account: string;
   /** The Budget's or the lock's `created_slot`: an address can be used again later. */
   createdSlot: string;
@@ -60,6 +61,14 @@ export interface Upstream {
    * busy with the very job the buyer is asking about.
    */
   light?(messages: UpstreamMessage[]): boolean;
+  /**
+   * A media provider's price for a standard payment: reads the request's
+   * one-call job before any payment is asked for or taken and returns the most
+   * units it can cost. Throws `UpstreamRefusal` for anything a standard payment
+   * cannot buy (another action, a job the provider would refuse) and, when
+   * `paying` is set, while another job is running.
+   */
+  quote?(messages: UpstreamMessage[], paying?: boolean): { units: number };
 }
 
 type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;

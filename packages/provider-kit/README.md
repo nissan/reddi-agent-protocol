@@ -201,6 +201,7 @@ A buyer sends the same paid call as for chat, to `POST /v1/chat/completions`, wi
 A job is `{"prompt": "..."}` plus `voice` for speech, `count` and `size` for images, or `seconds` for video. It takes text only: a job that names a file, a link or reference media is refused.
 
 - **Start, status and collect are paid from a pooled Budget**, because one lock pays for one call and a job is three or more. A buyer paying with a single lock sends `run`. Set `budgets.enabled` to offer the full flow; `doctor` warns when it is off. A media provider asks a Budget for a slice of 2 worst-case calls (`budgets.reserveCalls`, 10 for chat), since a job's calls each allow the whole job's cost.
+- **Standard payments buy a one-call job.** With `payments.exact`, `payments.mppCharge` or `payments.upto` switched on, a buyer on a standard client sends `{"action":"run","job":{...}}` and pays for that job alone. The kit reads the job before it quotes: the price on `exact` and MPP charge is the most the job can cost (the image count; the seconds asked for a video, with the length tolerance; the longest a speech script can run), and a shorter result is not refunded on those two rails. On `upto` that worst case is the ceiling and you are paid for the result as measured. Any other action, or a job you would refuse, is turned away before a payment is looked at. A job that fails after the payment is refunded in full (or the channel closed at zero) and counts against the rail's `maxFailedSettlesPerHour`. The `max_tokens` the buyer names is not used on these rails.
 - **The buyer's maximum is the `max_tokens` of the call that starts the job**, in output units (milliseconds or images). It must cover the job's worst case, which the refusal states (`max_too_low`), and the bill never passes it.
 - **The bill is what the kit measured**: the length read from the WAV, FLAC or MP4 file, or the number of images that are real PNG, JPEG or WebP files. A file of another type, an empty one, one over `limits.maxFileMb` or one that runs past your limit fails the job, and a failed job is never charged.
 - **Collect is charged once.** Collecting again returns fresh links and charges nothing. A collect whose `max_tokens` is below what the result costs is refused, not discounted.
@@ -433,7 +434,7 @@ What to know before you switch it on:
 - **It is not RAP escrow.** Unused tokens are not refunded, and there is no judge and no rating on these calls. The offer, your provider's metadata and the receipt all say so, and the receipt names the payment as `direct`.
 - **You pay the network fee** of each payment (about 0.00001 SOL), so keep SOL in the provider wallet. `maxFailedSettlesPerHour` (default 20) withdraws the offer for the rest of an hour once that many sponsored transactions failed in it.
 - **You bear the fee on a refund.** A refund returns the full amount from your token account; the fee leg already went to the treasury.
-- **USDC chat and decision providers only for now.** Not SOL, not media providers, not serverless hosts. A decision provider is paid the price of one decision (see "Decision models").
+- **USDC providers only for now.** Not SOL, not serverless hosts. A decision provider is paid the price of one decision (see "Decision models"); a media provider is paid for a one-call job (see "Sell speech, images or video").
 - Payments taken are written to `.rap-provider/exact-payments.jsonl` (`payments.exact.file`) before the model runs. A payment taken just before a stop is sent back at the next start. A refund that could not be sent, or a payment never seen to land before a stop, is logged with `alert: true` for you to settle by hand: the kit does not send money on a guess.
 
 ## MPP charge payments (optional)
@@ -450,7 +451,7 @@ npm install @solana/pay-kit@0.15.1 mppx@0.22.14
 
 Your 402 then also carries `WWW-Authenticate: Payment`, next to the x402 offer, so an x402 client and an MPP client each find their own. The buyer's client answers with `Authorization: Payment`, and a paid answer carries `Payment-Receipt` beside your provider's own signed receipt.
 
-It works like standard `exact` payments, and everything in the list above applies here too: a plain USDC transfer of the same fixed price, the RAP fee as a split to the treasury in the same transaction, your provider as fee payer, the payment taken and confirmed before the model runs, the whole amount sent back if the model then fails, the same journal file (`payments.exact.file`) and the same limits (USDC chat and decision providers only, not serverless hosts). `payments.mppCharge.maxFailedSettlesPerHour` (default 20) is this rail's own limit on sponsored transactions that fail.
+It works like standard `exact` payments, and everything in the list above applies here too: a plain USDC transfer of the same fixed price, the RAP fee as a split to the treasury in the same transaction, your provider as fee payer, the payment taken and confirmed before the model runs, the whole amount sent back if the model then fails, the same journal file (`payments.exact.file`) and the same limits (USDC providers only, not serverless hosts). `payments.mppCharge.maxFailedSettlesPerHour` (default 20) is this rail's own limit on sponsored transactions that fail.
 
 What is particular to it:
 
@@ -484,7 +485,7 @@ What you take on by switching it on:
 - `payments.upto.maxFailedSettlesPerHour` (default 20) withdraws the offer for the rest of an hour after that many opens that reached the network and failed.
 - Your ADL names every standard payment you switched on (`exact`, `upto`, MPP `charge`) beside the RAP escrow charge, with what it does not carry, and your listing shows them apart from RAP escrow. Run `rap-provider register` again after switching one on or off.
 - `rap-provider doctor` adds lines for this rail when it is on: the token account its payout and fee use, whether the wallet's SOL covers the rent of `maxOpenChannels` channels at once, and whether the channel file can be written.
-- USDC chat and decision providers only; not media providers, and not serverless hosts. For a decision provider the ceiling is the price of one decision, claimed whole for a valid answer.
+- USDC providers only; not serverless hosts. For a decision provider the ceiling is the price of one decision, claimed whole for a valid answer. For a media provider the ceiling is the most a one-call job can cost, and the claim is for the result as measured.
 
 `rap-provider doctor` adds lines for a provider that takes standard payments (x402 `exact` or MPP charge): which rails are on, that the wallet's own token account can receive them (a recovery payout account does not), how many sponsored payments the wallet's SOL covers, that the payment record file can be written, and for MPP charge that the two optional packages are installed at the pinned versions.
 

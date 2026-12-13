@@ -14,6 +14,7 @@ import type { ExactSettled, ExactVerdict } from "../src/exact.js";
 import { CHANNEL_ACCOUNT_BYTES, CHANNEL_OPEN_SLOT_WINDOW, PAYMENT_CHANNELS_PROGRAM, voucherMessage, voucherSigner } from "../src/upto-channel.js";
 import { FileUptoJournal, MemoryUptoJournal, UPTO_RAIL, UPTO_SCHEME, UPTO_WITHDRAW_DELAY_SECONDS, uptoBucket, type UptoChannelRecord, type UptoDesk, type UptoJournal, type UptoPaymentPayload } from "../src/upto.js";
 import { UpstreamError, type Upstream } from "../src/upstream.js";
+import { createMediaDesk } from "../src/media.js";
 import { ata, buyer, config, configFile, CURRENT_SLOT, fakeChain, provider, TOKEN_PROGRAM, USDC, type FakeChain } from "./helpers.js";
 
 pinLaunchRateClock();
@@ -96,7 +97,7 @@ function sealOnClose(chain: FakeChain): void {
   };
 }
 
-function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; desk?: Parameters<typeof fakeDesk>[1]; noDesk?: boolean; journal?: UptoJournal; upstreamError?: Error; replies?: string[]; usage?: { prompt_tokens: number; completion_tokens: number } } = {}) {
+function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; desk?: Parameters<typeof fakeDesk>[1]; noDesk?: boolean; journal?: UptoJournal; upstreamError?: Error; upstream?: Upstream; replies?: string[]; usage?: { prompt_tokens: number; completion_tokens: number } } = {}) {
   const chain = options.chain ?? fakeChain(null);
   sealOnClose(chain);
   const desk = fakeDesk(chain, options.desk);
@@ -112,7 +113,7 @@ function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>;
   };
   const journal = options.journal ?? new MemoryUptoJournal();
   const logs: Record<string, unknown>[] = [];
-  const handler = createProviderHandler(config(options.file ?? UPTO_ON), { chain, upstream, replayStore: new MemoryNonceReplayStore(), ...(options.noDesk ? {} : { upto: desk }), uptoJournal: journal, signMessage, now: () => new Date(clock.now), log: (event) => logs.push(event) });
+  const handler = createProviderHandler(config(options.file ?? UPTO_ON), { chain, upstream: options.upstream ?? upstream, replayStore: new MemoryNonceReplayStore(), ...(options.noDesk ? {} : { upto: desk }), uptoJournal: journal, signMessage, now: () => new Date(clock.now), log: (event) => logs.push(event) });
   const call = (headers: Record<string, string> = {}, body = BODY) => handler(new Request("http://localhost:8787/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", ...headers }, body }));
   return { chain, upstream, call, desk, journal, handler, clock, logs };
 }
@@ -528,4 +529,27 @@ test("RAP-X402UPTO-BUILD-S3: a decision whose answer is not a declared one close
   // Closed with a voucher for nothing: no fee transfer rides in it.
   assert.equal(chain.sent.length, 1);
   assert.equal(chain.sent[0]!.some((ix) => isTransfer(ix)), false);
+});
+
+// A speech provider (#1418) with `upto` switched on: the ceiling is the longest the script can run, the claim is the clip's measured length.
+test("RAP-X402UPTO-BUILD-S1: a media provider is paid for the measured result through a channel, and the rest goes back", async () => {
+  const file = { upstream: undefined, price: { currency: "USDC", perSecond: "0.02" }, media: { kind: "speech", adapter: { type: "mock" }, results: { dir: mkdtempSync(join(tmpdir(), "rap-media-upto-")) } }, payments: { upto: { enabled: true } } } as never as Partial<ProviderConfigFile>;
+  const media = createMediaDesk({ media: config(file).media!, publicUrl: "http://localhost:8787" });
+  const { call, chain } = setup({ file, upstream: media.upstream });
+  const body = JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ action: "run", job: { prompt: "Ship the feature. Skip the SaaS. Thirty characters more." } }) }] });
+  const offer = await uptoOffer(call, body);
+  const ceiling = BigInt(offer.amount);
+  const response = await pay(call, payment(offer).header, body);
+  assert.equal(response.status, 200);
+  const answer = (await response.json()) as { choices: { message: { content: string } }[]; reddi: { payment: { charged: string; refund: string } } };
+  const result = JSON.parse(answer.choices[0]!.message.content) as { status: string; files: { seconds: number }[] };
+  assert.equal(result.status, "ready");
+  const charged = BigInt(decodePaymentResponse(response.headers.get("payment-response")!)!.amount!);
+  // 0.02 USDC a second is 20 base units a millisecond of the clip that was made.
+  assert.equal(charged, BigInt(Math.round(result.files[0]!.seconds * 1000)) * 20n);
+  assert.ok(charged > 0n && charged < ceiling, `charged ${charged} of ${ceiling}`);
+  assert.equal(chain.sent.length, 1);
+  // A status call gets no upto offer: it belongs to a Budget.
+  const status = await accepts(call, JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ action: "status", task: "t_AAAAAAAAAAAAAAAAAAAAAA" }) }] }));
+  assert.deepEqual(status.map((entry) => entry.scheme), [RAP_ESCROW_SCHEME]);
 });

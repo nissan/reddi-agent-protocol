@@ -141,7 +141,7 @@ export function mediaMetadata(media: MediaConfig): Record<string, unknown> {
 
 function ownerOf(caller: UpstreamCaller | undefined): string | undefined {
   if (!caller) return undefined;
-  return `${caller.payment === "budget" ? "budget" : "lock"}:${caller.account}:${caller.createdSlot}`;
+  return `${caller.payment === "budget" ? "budget" : caller.payment === "direct" ? "direct" : "lock"}:${caller.account}:${caller.createdSlot}`;
 }
 
 function completion(model: string, content: Record<string, unknown>, outputTokens: number): Record<string, unknown> {
@@ -467,6 +467,15 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
         return false;
       }
     },
+    quote(messages, paying) {
+      const body = instruction({ model: "", messages, max_tokens: 0 });
+      // A standard payment names no account that lasts past the call, so it buys a job that answers in one.
+      if (body.action !== "run") throw new UpstreamRefusal(400, "budget_required", 'A standard payment buys a one-call job: send {"action": "run", "job": {...}}. Start, status and collect are paid from a Budget.');
+      const { worstUnits } = checkJob(body.job);
+      // Asked again as the payment arrives: a job already running would refuse this one after the money moved.
+      if (paying && (running || waiting.length > 0)) throw new UpstreamRefusal(503, "provider_busy", "This provider is working on another job.", 10);
+      return { units: worstUnits };
+    },
     async createChatCompletion(request) {
       sweep();
       const body = instruction(request);
@@ -476,7 +485,7 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
       const budget = request.caller.payment === "budget";
       switch (body.action) {
         case "start": {
-          if (!budget) throw new UpstreamRefusal(400, "budget_required", 'Start, status and collect are paid from a Budget. With a lock, send {"action": "run", "job": {...}} for a job short enough to answer in one call.');
+          if (!budget) throw new UpstreamRefusal(400, "budget_required", 'Start, status and collect are paid from a Budget. With a lock or a standard payment, send {"action": "run", "job": {...}} for a job short enough to answer in one call.');
           const { task } = begin(body, request, owner);
           log({ event: "media_job_started", task: task.task, kind: task.kind });
           return completion(request.model, { task: task.task, kind: task.kind, status: task.status, queue_position: waiting.findIndex((w) => w.task === task) + 1, max_units: task.maxUnits, billed: { unit: unitName(task.kind), units: 0, note: "starting is free; you pay once, when you collect" } }, 0);

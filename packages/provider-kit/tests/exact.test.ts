@@ -12,6 +12,8 @@ import { createProviderHandler, providerMetadata, PROVIDER_RECEIPT_HEADER } from
 import { parseProviderConfig, type ProviderConfigFile } from "../src/config.js";
 import { EXACT_OFFER_SECONDS, EXACT_SCHEME, ExactMemos, FileExactJournal, MemoryExactJournal, exactRefundInstruction, type ExactJournal, type ExactPaymentPayload, type ExactSettled, type ExactSettler, type ExactTerms, type ExactVerdict } from "../src/exact.js";
 import { UpstreamError, type Upstream } from "../src/upstream.js";
+import { createMediaDesk } from "../src/media.js";
+import type { MediaAdapter } from "../src/media-adapters.js";
 import { ata, buyer, config, configFile, fakeChain, provider, TOKEN_PROGRAM, USDC, type FakeChain } from "./helpers.js";
 
 pinLaunchRateClock();
@@ -48,7 +50,7 @@ function fakeSettler(over: { verify?: ExactVerdict; settle?: ExactSettled | Erro
   return settler;
 }
 
-function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; settler?: ReturnType<typeof fakeSettler> | null; journal?: ExactJournal; upstreamError?: Error; replies?: string[] } = {}) {
+function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; settler?: ReturnType<typeof fakeSettler> | null; journal?: ExactJournal; upstreamError?: Error; replies?: string[]; upstream?: Upstream } = {}) {
   const chain = options.chain ?? fakeChain(null);
   const settler = options.settler === null ? undefined : options.settler ?? fakeSettler();
   const clock = { now: NOW };
@@ -63,7 +65,7 @@ function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>;
   };
   const journal = options.journal ?? new MemoryExactJournal();
   const logs: Record<string, unknown>[] = [];
-  const handler = createProviderHandler(config(options.file ?? EXACT_ON), { chain, upstream, replayStore: new MemoryNonceReplayStore(), ...(settler ? { exact: settler } : {}), exactJournal: journal, signMessage, now: () => new Date(clock.now), log: (event) => logs.push(event) });
+  const handler = createProviderHandler(config(options.file ?? EXACT_ON), { chain, upstream: options.upstream ?? upstream, replayStore: new MemoryNonceReplayStore(), ...(settler ? { exact: settler } : {}), exactJournal: journal, signMessage, now: () => new Date(clock.now), log: (event) => logs.push(event) });
   const call = (headers: Record<string, string> = {}, body = BODY) => handler(new Request("http://localhost:8787/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", ...headers }, body }));
   return { chain, upstream, call, settler: settler!, journal, handler, clock, logs };
 }
@@ -510,4 +512,61 @@ test("RAP-X402EXACT-S2: a decision provider refuses over-long input before any p
   assert.equal(locked.status, 402);
   assert.equal(((await locked.json()) as { error: { code: string } }).error.code, "budget_required");
   assert.deepEqual(decodePaymentRequired(locked.headers.get("payment-required")!)!.accepts.map((entry) => entry.scheme), [EXACT_SCHEME]);
+});
+
+// A media provider (#1418) with `exact` switched on: a one-call job at the most it can cost.
+function imageShop(over: { adapter?: MediaAdapter; payments?: Record<string, unknown> } = {}) {
+  const file = { upstream: undefined, price: { currency: "USDC", perImage: "0.015" }, media: { kind: "image", adapter: { type: "mock" }, results: { dir: mkdtempSync(join(tmpdir(), "rap-media-exact-")) } }, payments: over.payments ?? { exact: { enabled: true } } } as never as Partial<ProviderConfigFile>;
+  const desk = createMediaDesk({ media: config(file).media!, publicUrl: "http://localhost:8787", ...(over.adapter ? { adapter: over.adapter } : {}) });
+  return { ...setup({ file, upstream: desk.upstream }), file };
+}
+const RUN_TWO = JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ action: "run", job: { prompt: "a lighthouse at dusk", count: 2 } }) }], max_tokens: 4 });
+const STATUS = JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ action: "status", task: "t_AAAAAAAAAAAAAAAAAAAAAA" }) }], max_tokens: 4 });
+
+test("RAP-X402EXACT-S1: a media provider prices a one-call job from the job itself and hands over the result once paid", async () => {
+  const { call, settler, file } = imageShop();
+  const offered = await accepts(call, RUN_TWO);
+  assert.deepEqual(offered.map((entry) => entry.scheme), [RAP_ESCROW_SCHEME, EXACT_SCHEME]);
+  // Two images at 0.015 USDC: the job's own count, not the larger limit the buyer named.
+  assert.equal(offered[1]!.amount, "30000");
+  const response = await pay(call, offered[1]!, RUN_TWO);
+  assert.equal(response.status, 200);
+  assert.deepEqual(settler.events, ["verify", "settle"]);
+  const body = (await response.json()) as { choices: { message: { content: string } }[]; reddi: { payment: Record<string, unknown> } };
+  const result = JSON.parse(body.choices[0]!.message.content) as { status: string; files: { url: string }[]; billed: { units: number } };
+  assert.equal(result.status, "ready");
+  assert.equal(result.files.length, 2);
+  assert.equal(result.billed.units, 2);
+  assert.equal(body.reddi.payment.charged, "0.03");
+  assert.equal(body.reddi.payment.fee, "0.00075");
+  assert.deepEqual(Object.keys((providerMetadata(config(file)) as { payments: Record<string, unknown> }).payments), ["exact"]);
+});
+
+test("RAP-X402EXACT-S2: a media provider takes no payment for anything but a one-call job it would run", async () => {
+  const { call, settler } = imageShop();
+  // Status belongs to a Budget: no standard offer for it.
+  assert.deepEqual((await accepts(call, STATUS)).map((entry) => entry.scheme), [RAP_ESCROW_SCHEME]);
+  const offer = await exactOffer(call, RUN_TWO);
+  const moved = await pay(call, offer, STATUS);
+  assert.equal(moved.status, 400);
+  assert.equal(((await moved.json()) as { error: { code: string } }).error.code, "budget_required");
+  // A job over the provider's limit is refused the same way.
+  const tooMany = await pay(call, offer, JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ action: "run", job: { prompt: "x", count: 99 } }) }] }));
+  assert.equal(tooMany.status, 400);
+  assert.equal(((await tooMany.json()) as { error: { code: string } }).error.code, "invalid_job");
+  // Nothing was checked, sent or run for either.
+  assert.deepEqual(settler.events, []);
+});
+
+test("RAP-X402EXACT-S3: a media job that fails after the payment is sent back in full and counted against the hourly limit", async () => {
+  const failing: MediaAdapter = { run: async () => { throw new UpstreamError("the model server is down"); } };
+  const { call, chain } = imageShop({ adapter: failing, payments: { exact: { enabled: true, maxFailedSettlesPerHour: 1 } } });
+  const response = await pay(call, await exactOffer(call, RUN_TWO), RUN_TWO);
+  assert.equal(response.status >= 400, true);
+  const body = (await response.json()) as { charged: boolean; refundSignature: string };
+  assert.equal(body.charged, false);
+  assert.equal(chain.sent.length, 1);
+  assert.ok(body.refundSignature);
+  // The limit is reached: exact is withdrawn for the hour.
+  assert.deepEqual((await accepts(call, RUN_TWO)).map((entry) => entry.scheme), [RAP_ESCROW_SCHEME]);
 });
