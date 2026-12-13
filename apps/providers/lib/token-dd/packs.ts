@@ -45,6 +45,7 @@ interface JupiterTokenRow {
   symbol?: unknown;
   circSupply?: unknown;
   holderCount?: unknown;
+  audit?: { topHoldersPercentage?: unknown } | null;
 }
 
 interface MintInfo {
@@ -224,6 +225,12 @@ export async function gatherEvidence(mint: string, sources: TokenSources): Promi
     s.read("largest_holder_share", "percent", largest, "/result/value", undefined, { coverage: ok(largest) ? "missing" : "denied", note: reason });
     s.read("top10_holder_share", "percent", largest, "/result/value", undefined, { coverage: ok(largest) ? "missing" : "denied", note: reason });
   }
+  // Jupiter's own concentration figure, last so the earlier IDs keep their numbers. It is a second, independent
+  // reading: the holder scan above is refused for very large mints (first devnet runs: "account index service overloaded").
+  const jupiterTop = num(tokenRow?.audit?.topHoldersPercentage);
+  const jupiterTopNote = "Jupiter's audit figure for the share of supply held by the largest holders. Jupiter does not say how many holders it counts or whether pools are included, so it is not the same figure as the ten largest token accounts.";
+  if (jupiterTop !== null && jupiterTop >= 0 && jupiterTop <= 100) s.computed("top_holders_share_jupiter", "percent", round(jupiterTop, 2), "Jupiter's topHoldersPercentage, rounded to two decimals", [], token, jupiterTopNote);
+  else s.read("top_holders_share_jupiter", "percent", token, `/${Math.max(tokenIndex, 0)}/audit/topHoldersPercentage`, undefined, { coverage: ok(token) ? "missing" : "denied", note: ok(token) ? "Jupiter gives no top-holders figure for this token." : why(token) });
 
   const empty = mintInfo.state !== "mint" && !tokenRow && !pairs.length && priceRow === undefined;
   return {

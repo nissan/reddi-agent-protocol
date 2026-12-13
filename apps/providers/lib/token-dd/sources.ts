@@ -48,6 +48,8 @@ export interface HttpTokenSourcesOptions {
   timeoutMs?: number;
   /** Limit for getTokenLargestAccounts, which scans every token account of the mint. */
   largestAccountsTimeoutMs?: number;
+  /** Pause before the holder scan is tried again after an RPC error (default 1 s). */
+  largestAccountsRetryDelayMs?: number;
   jupiterApiKey?: string;
   /** Where an RPC error's detail is logged. Default: a JSON line on stderr. */
   log?: (event: Record<string, unknown>) => void;
@@ -139,7 +141,21 @@ export class HttpTokenSources implements TokenSources {
   tokenSupply(mint: string) {
     return this.rpc("getTokenSupply", [mint, { commitment: "confirmed" }]);
   }
-  largestAccounts(mint: string) {
-    return this.rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }], this.opts.largestAccountsTimeoutMs ?? 20_000);
+  /**
+   * The holder scan. An RPC can answer it with a passing error ("account index service overloaded, please try
+   * again"), so an RPC error is tried again, up to three attempts inside the one time limit.
+   */
+  async largestAccounts(mint: string) {
+    const limit = this.opts.largestAccountsTimeoutMs ?? 20_000;
+    const started = Date.now();
+    let last: SourceResponse | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const left = limit - (Date.now() - started);
+      if (last && left < 2_000) break;
+      if (last) await new Promise((resolve) => setTimeout(resolve, this.opts.largestAccountsRetryDelayMs ?? 1_000));
+      last = await this.rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }], Math.max(1_000, limit - (Date.now() - started)));
+      if (last.error !== "RPC returned an error") break;
+    }
+    return last!;
   }
 }
