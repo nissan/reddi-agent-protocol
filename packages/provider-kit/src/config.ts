@@ -734,9 +734,8 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const maxFailedSettlesPerHour = exactRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(exactRaw.maxFailedSettlesPerHour);
   if (!Number.isSafeInteger(maxFailedSettlesPerHour) || maxFailedSettlesPerHour < 1 || maxFailedSettlesPerHour > 1_000) errors.push("payments.exact.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
   if (exactEnabled) {
-    // A plain transfer in USDC for a chat call or one decision. A media provider is paid in ways this rail does not carry yet.
+    // A plain transfer in USDC for a chat call, one decision or a one-call media job.
     if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.exact.enabled: standard exact payments are in USDC only for now");
-    if (file.media !== undefined) errors.push("payments.exact.enabled: a media provider does not take standard exact payments yet");
   }
   const mppRaw = paymentsRaw?.mppCharge === undefined ? {} : isRecord(paymentsRaw.mppCharge) ? paymentsRaw.mppCharge : undefined;
   if (!mppRaw) errors.push("payments.mppCharge: must be an object");
@@ -745,9 +744,8 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const mppMaxFailedSettlesPerHour = mppRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(mppRaw.maxFailedSettlesPerHour);
   if (!Number.isSafeInteger(mppMaxFailedSettlesPerHour) || mppMaxFailedSettlesPerHour < 1 || mppMaxFailedSettlesPerHour > 1_000) errors.push("payments.mppCharge.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
   if (mppEnabled) {
-    // The same bounds as `exact`: a plain transfer in USDC for a chat call or one decision.
+    // The same bounds as `exact`: a plain transfer in USDC.
     if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.mppCharge.enabled: MPP charge payments are in USDC only for now");
-    if (file.media !== undefined) errors.push("payments.mppCharge.enabled: a media provider does not take MPP charge payments yet");
   }
   const uptoRaw = paymentsRaw?.upto === undefined ? {} : isRecord(paymentsRaw.upto) ? paymentsRaw.upto : undefined;
   if (!uptoRaw) errors.push("payments.upto: must be an object");
@@ -758,9 +756,8 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const uptoMaxOpenChannels = uptoRaw?.maxOpenChannels === undefined ? 50 : Number(uptoRaw.maxOpenChannels);
   if (!Number.isSafeInteger(uptoMaxOpenChannels) || uptoMaxOpenChannels < 1 || uptoMaxOpenChannels > 10_000) errors.push("payments.upto.maxOpenChannels: must be a whole number from 1 to 10000");
   if (uptoEnabled) {
-    // A channel in USDC for a chat call or one decision. A media provider is paid in ways this rail does not carry yet.
+    // A channel in USDC for a chat call, one decision or a one-call media job.
     if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.upto.enabled: standard upto payments are in USDC only for now");
-    if (file.media !== undefined) errors.push("payments.upto.enabled: a media provider does not take standard upto payments yet");
   }
   const corsRaw = file.cors === undefined ? {} : isRecord(file.cors) ? file.cors : undefined;
   if (!corsRaw) errors.push("cors: must be an object");
