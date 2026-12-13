@@ -354,9 +354,9 @@ export function prepareBudget(
   };
 }
 
-export function withPriority(feePayer: PublicKey, blockhash: string, instructions: TransactionInstruction[]): string {
+export function withPriority(feePayer: PublicKey, blockhash: string, instructions: TransactionInstruction[], units: number = BUDGET_OPEN_COMPUTE_UNITS): string {
   const tx = new Transaction({ feePayer, recentBlockhash: blockhash });
-  tx.add(ComputeBudgetProgram.setComputeUnitLimit({ units: BUDGET_OPEN_COMPUTE_UNITS }));
+  tx.add(ComputeBudgetProgram.setComputeUnitLimit({ units }));
   tx.add(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: BUDGET_MICRO_LAMPORTS_PER_UNIT }));
   tx.add(...instructions);
   return tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString("base64");
