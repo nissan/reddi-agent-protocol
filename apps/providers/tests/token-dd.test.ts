@@ -184,6 +184,14 @@ test("a specialist cut off at its output limit says so, so the buyer knows to al
   assert.match(text, /The price is \$0\.4221/);
 });
 
+test("a provider can require more output room than the bare minimum, and refuses less before any work", async () => {
+  const seen: UpstreamRequest[] = [];
+  const upstream = createTokenDueDiligenceUpstream({ model: model(GOOD, seen), prompts: PROMPTS, sources: sources(), minMaxTokens: 24000 });
+  await assert.rejects(ask(upstream, MINT, 8000), (error: unknown) => error instanceof UpstreamRefusal && error.code === "max_tokens_too_low" && /at least 24000/.test(error.message));
+  assert.equal(seen.length, 0);
+  assert.match(contentOf(await ask(upstream, MINT, 24000)), /The price is \$0\.4221/);
+});
+
 test("a specialist that fails leaves its section marked not available; the rest of the brief still stands", async () => {
   const upstream = createTokenDueDiligenceUpstream({ model: model({ ...GOOD, liquidity: "I cannot answer in JSON.", safety: new UpstreamError("the model answered with status 429", 429) }), prompts: PROMPTS, sources: sources() });
   const body = await ask(upstream, MINT);

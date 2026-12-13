@@ -43,6 +43,11 @@ export interface TokenDueDiligenceOptions {
   sources: TokenSources;
   /** How long the whole call may take, evidence and model calls together (default 270 s). */
   deadlineMs?: number;
+  /**
+   * The least `max_tokens` a call may ask for; a smaller ask is refused before any work or charge. Default
+   * MIN_MAX_TOKENS. Set it for a model that reasons before it writes, which needs far more room than its answer.
+   */
+  minMaxTokens?: number;
   now?: () => number;
 }
 
@@ -188,6 +193,7 @@ export function renderBrief(b: Brief): string {
 export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOptions): Upstream {
   const now = options.now ?? Date.now;
   const deadlineMs = options.deadlineMs ?? 270_000;
+  const minMaxTokens = Math.max(MIN_MAX_TOKENS, options.minMaxTokens ?? MIN_MAX_TOKENS);
 
   return {
     async createChatCompletion(request: UpstreamRequest): Promise<Record<string, unknown>> {
@@ -195,7 +201,7 @@ export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOption
       const asked = [...request.messages].reverse().find((m) => m.role === "user")?.content ?? "";
       const read = readRequest(asked);
       if ("problem" in read) throw new UpstreamRefusal(400, "mint_required", read.problem);
-      if (request.max_tokens < MIN_MAX_TOKENS) throw new UpstreamRefusal(400, "max_tokens_too_low", `This brief makes four model calls: allow at least ${MIN_MAX_TOKENS} output tokens (max_tokens).`);
+      if (request.max_tokens < minMaxTokens) throw new UpstreamRefusal(400, "max_tokens_too_low", `This brief makes four model calls: allow at least ${minMaxTokens} output tokens (max_tokens).`);
 
       const evidence: Evidence = await gatherEvidence(read.mint, options.sources);
       if (evidence.mint.state === "not_found") throw new UpstreamRefusal(404, "mint_not_found", "No account with this address exists on Solana mainnet.");
