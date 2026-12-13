@@ -230,7 +230,17 @@ export type CheckedTerms = {
   releaseOnCompletion: boolean;
 };
 
-export function checkTerms(input: Partial<Record<keyof BudgetTerms, unknown>>, programId: PublicKey, env: Record<string, string | undefined> = process.env): CheckedTerms | BudgetFailure {
+/**
+ * `emailLater`: the alert email is not part of these terms yet (a QR
+ * purchase, #1489, where the paying wallet gives and confirms it at the
+ * claim), so its confirmation is not asked for here.
+ */
+export function checkTerms(
+  input: Partial<Record<keyof BudgetTerms, unknown>>,
+  programId: PublicKey,
+  env: Record<string, string | undefined> = process.env,
+  options: { emailLater?: boolean } = {},
+): CheckedTerms | BudgetFailure {
   const network = budgetNetwork(env);
   if (typeof input.payer !== "string" || !BASE58.test(input.payer)) return fail(400, "invalid_payer", "Connect a wallet first.");
   let payer: PublicKey;
@@ -273,7 +283,7 @@ export function checkTerms(input: Partial<Record<keyof BudgetTerms, unknown>>, p
   const email = typeof input.email === "string" ? input.email.trim() : "";
   const problem = contactProblem({ email });
   if (problem) return fail(400, "contact_required", problem);
-  const unproved = emailProofProblem({ network, payer: payer.toBase58(), email, proof: input.emailProof, env });
+  const unproved = options.emailLater ? undefined : emailProofProblem({ network, payer: payer.toBase58(), email, proof: input.emailProof, env });
   if (unproved === "not_configured") {
     console.error(JSON.stringify({ source: "budget-page", event: "email_confirm_not_configured" }));
     return fail(503, "email_confirm_not_configured", "New Budgets are paused while alert confirmation is set up. Try again later.");

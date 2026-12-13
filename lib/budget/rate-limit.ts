@@ -19,7 +19,7 @@ import { createHash } from "crypto";
 import { rpcClientKey } from "@/lib/rpc/rate-limit";
 import type { BudgetNetwork } from "./network";
 
-export type BudgetRoute = "prepare" | "start" | "qr_pay" | "read" | "chat" | "connect" | "connect_server" | "mcp_call";
+export type BudgetRoute = "prepare" | "start" | "qr_pay" | "qr_claim" | "read" | "chat" | "connect" | "connect_server" | "mcp_call";
 type Scope = "ip" | "key" | "payer" | "global";
 type Rule = { scope: Scope; windowSeconds: number; limit: number };
 
@@ -42,6 +42,12 @@ export const BUDGET_RATE_RULES: Record<BudgetRoute, Rule[]> = {
     { scope: "ip", windowSeconds: 3_600, limit: 20 },
     { scope: "key", windowSeconds: 3_600, limit: 6 },
     { scope: "global", windowSeconds: 3_600, limit: 400 },
+  ],
+  // The paying wallet's claim of a QR Budget's key (#1489). `key` is the Budget's record id; the
+  // signature is checked after, so like `qr_pay` it is never counted against the payer.
+  qr_claim: [
+    { scope: "ip", windowSeconds: 3_600, limit: 60 },
+    { scope: "key", windowSeconds: 3_600, limit: 20 },
   ],
   read: [{ scope: "ip", windowSeconds: 60, limit: 120 }],
   chat: [

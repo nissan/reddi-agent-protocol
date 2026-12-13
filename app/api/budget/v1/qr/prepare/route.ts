@@ -34,5 +34,5 @@ export async function POST(request: Request) {
   const deps = budgetCustodyDeps();
   const judgeNotReady = judged && deps ? await budgetJudgeNotReady(budgetChain(), deps) : undefined;
   if (judgeNotReady) return judgeNotReady;
-  return tryJson({ ticket: prepared.ticket, agentSecret: prepared.agentSecret, solanaPayUrl: prepared.solanaPayUrl, expiresAt: prepared.expiresAt });
+  return tryJson({ ticket: prepared.ticket, solanaPayUrl: prepared.solanaPayUrl, expiresAt: prepared.expiresAt });
 }

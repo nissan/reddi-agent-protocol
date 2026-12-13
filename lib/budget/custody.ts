@@ -200,31 +200,40 @@ export function relayAuthorizationMessage(a: RelayAuthorization): Uint8Array {
 }
 
 /**
- * The terms a phone wallet commits to when it opens a Budget from a Solana
- * Pay QR (#1375). A transaction request can only sign a transaction, never a
- * message, so the commitment rides in the Budget's own address instead: the
- * nonce is `budgetCommitmentNonce`, the first 16 bytes of the SHA-256 of this
- * text, and the address is `["budget", payer, nonce]`. Only the payer can sign
- * `open_budget`, so a Budget at that address proves the payer agreed to these
- * terms; a record with any line changed names an address where the payer
- * opened nothing. Every line of `relayAuthorizationMessage` but the Budget
- * (which this text decides), under its own first line.
+ * What a phone wallet commits to when it opens a Budget from a Solana Pay QR
+ * (#1375, #1489). A transaction request can only sign a transaction, never a
+ * message, so the commitment rides in the Budget's own address: the nonce is
+ * `budgetQrCommitmentNonce`, the first 16 bytes of the SHA-256 of this text,
+ * and the address is `["budget", payer, nonce]`. Only the payer can sign
+ * `open_budget`, so a Budget there proves the payer agreed to these terms.
+ *
+ * The alert contact and the agent key are left out: the page that showed the
+ * QR must not choose them (security review, 13 December 2026). The payer adds
+ * them when it claims the key with its wallet's signature over the ordinary
+ * `relayAuthorizationMessage` (`claimQrSpender`). The QR's ticket id stands in
+ * for the issue time, so two QRs with the same terms give two addresses.
  */
-export function budgetCommitmentMessage(a: Omit<RelayAuthorization, "budget">): Uint8Array {
-  const signed = new TextDecoder().decode(relayAuthorizationMessage({ ...a, budget: "-" })).split("\n");
-  return new TextEncoder().encode(["Reddi Agent Protocol: Budget terms committed by address v1", ...signed.slice(1).filter((line) => !line.startsWith("budget: "))].join("\n"));
+export type QrCommitment = Omit<RelayAuthorization, "budget" | "contact" | "agentKeySha256" | "issuedAt"> & { ticket: string };
+
+const QR_LEFT_OUT = ["budget: ", "alerts email: ", "alerts webhook: ", "agent key hash: ", "issued at: "];
+
+export function budgetQrCommitmentMessage(c: QrCommitment): Uint8Array {
+  const signed = new TextDecoder().decode(relayAuthorizationMessage({ ...c, budget: "-", contact: {}, agentKeySha256: "-", issuedAt: 0 })).split("\n");
+  return new TextEncoder().encode(
+    ["Reddi Agent Protocol: Budget terms committed by address v2", ...signed.slice(1).filter((line) => !QR_LEFT_OUT.some((p) => line.startsWith(p))), `qr ticket: ${c.ticket}`].join("\n"),
+  );
 }
 
-/** The 16-byte Budget nonce that commits to `a` (`budgetCommitmentMessage`). */
-export function budgetCommitmentNonce(a: Omit<RelayAuthorization, "budget">): Buffer {
-  return createHash("sha256").update(budgetCommitmentMessage(a)).digest().subarray(0, 16);
+/** The 16-byte Budget nonce that commits to `c` (`budgetQrCommitmentMessage`). */
+export function budgetQrCommitmentNonce(c: QrCommitment): Buffer {
+  return createHash("sha256").update(budgetQrCommitmentMessage(c)).digest().subarray(0, 16);
 }
 
-/** Why the address does not commit to these terms, or undefined when it does. */
-function commitmentProblem(a: RelayAuthorization): string | undefined {
+/** Why the Budget's address does not commit to these terms, or undefined when it does. */
+function qrCommitmentProblem(c: QrCommitment & { budget: string }): string | undefined {
   try {
-    const want = budgetAddress(new PublicKey(a.payer), budgetCommitmentNonce(a), new PublicKey(a.terms.programId));
-    return want.toBase58() === a.budget ? undefined : "the Budget's address does not commit to the record's terms";
+    const want = budgetAddress(new PublicKey(c.payer), budgetQrCommitmentNonce(c), new PublicKey(c.terms.programId));
+    return want.toBase58() === c.budget ? undefined : "the Budget's address does not commit to the record's terms";
   } catch {
     return "the Budget's address does not commit to the record's terms";
   }
@@ -292,18 +301,18 @@ function authorizationOfRecord(record: SpenderRecord): RelayAuthorization | unde
  * limits the signer applies are the payer's signed ones.
  */
 export function recordAuthorizationProblem(record: SpenderRecord): string | undefined {
+  // A Budget bought by QR (#1489) carries no key until its payer claims it with a signature; then it is an ordinary signed record.
+  if (record.authorization?.kind === "qr-unclaimed") return "the payer has not claimed this Budget's key yet";
   const a = authorizationOfRecord(record);
   if (!a) return "the record lacks the payer's signed terms";
-  // QR records (#1375) have always had derived ids, so they are held to it on every network.
-  if ((record.network === "solana-mainnet-beta" || record.authorization!.kind === "commitment") && record.id !== recordIdFor(a.network, a.budget)) return "the record's id is not the one its signed Budget gives";
+  if (record.network === "solana-mainnet-beta" && record.id !== recordIdFor(a.network, a.budget)) return "the record's id is not the one its signed Budget gives";
   if (record.status !== "pending" && (record.mint ?? null) !== a.terms.mint) return "the record's token is not the signed one";
-  if (record.authorization!.kind === "commitment") {
-    // Devnet only until the QR path's security review passes (#1375): the payer's wallet never shows
-    // the alert address or the agent key hash on this path, so mainnet keeps the signed message.
-    if (record.network !== "solana-devnet") return "a Budget bought by QR is not served on this network yet";
-    // An address is a commitment only under RAP's own program: any other program can make accounts at its own addresses.
+  // A claimed QR record is held to its address too, on every network: the payer signed terms the address commits to.
+  if (record.qrTicket !== undefined) {
+    if (record.id !== recordIdFor(a.network, a.budget)) return "the record's id is not the one its signed Budget gives";
     if (a.terms.programId !== budgetProgramIdFor(record.network).toBase58()) return "the record names another program";
-    return commitmentProblem(a) ?? budgetTermsProblem(a);
+    const problem = qrCommitmentProblem({ ...a, ticket: record.qrTicket });
+    if (problem) return problem;
   }
   const signature = decodeSignature(record.authorization!.signature ?? "");
   try {
@@ -345,27 +354,18 @@ export function budgetTermsProblem(a: Pick<RelayAuthorization, "network" | "term
  * record. `agentSecret` is returned once: the agent presents it to have a
  * reserve or waive approved.
  */
-export async function createSpender<S extends string | undefined = string>(
+export async function createSpender(
   input: RelayAuthorization & {
-    /**
-     * The payer's Ed25519 signature over `relayAuthorizationMessage`, or
-     * `{ commitment: true }` for a Budget bought from a Solana Pay QR
-     * (#1375): then the nonce must be `budgetCommitmentNonce` of these terms,
-     * and the record proves nothing until the payer opens the Budget there.
-     */
-    signature: string | { commitment: true };
+    /** The payer's Ed25519 signature over `relayAuthorizationMessage`. */
+    signature: string;
     /** The Budget's 16-byte nonce (hex): the Budget must be the payer's own address for it, so nobody can claim another payer's Budget first. */
     nonce: string;
-    /**
-     * The agent secret whose hash (`agentKeySha256`) the payer signed. A QR
-     * record (`{ commitment: true }`) may leave it out: the server that makes
-     * it holds only the hash, and the page that showed the QR holds the key.
-     */
-    agentSecret: S;
+    /** The agent secret whose hash (`agentKeySha256`) the payer signed. */
+    agentSecret: string;
     programId: PublicKey;
   },
   deps: CustodyDeps,
-): Promise<{ ok: true; record: SpenderRecord; agentSecret: S } | CustodyFailure> {
+): Promise<{ ok: true; record: SpenderRecord; agentSecret: string } | CustodyFailure> {
   if (!deps.signer) return refuse("custody_not_configured", "Budget spending is not set up: BUDGET_SPENDER_KMS_ISSUER_ID or BUDGET_SPENDER_P256_PUBLIC_KEY is missing.");
   if (!BASE58.test(input.payer)) return refuse("invalid_payer", "The payer is not a Solana address.");
   if (!BASE58.test(input.budget)) return refuse("invalid_budget", "The Budget is not a Solana address.");
@@ -393,33 +393,23 @@ export async function createSpender<S extends string | undefined = string>(
   if (!Number.isInteger(input.issuedAt) || input.issuedAt < nowS - AUTHORIZATION_MAX_AGE_SECONDS || input.issuedAt > nowS + AUTHORIZATION_MAX_AHEAD_SECONDS) {
     return refuse("authorization_expired", "The payer's authorization is too old (or dated ahead): sign it again.");
   }
-  const commitment = typeof input.signature === "object" && input.signature !== null && input.signature.commitment === true;
-  const hashOnly = commitment && input.agentSecret === undefined && typeof input.agentKeySha256 === "string" && /^[0-9a-f]{64}$/.test(input.agentKeySha256);
-  if (!hashOnly && (typeof input.agentSecret !== "string" || !AGENT_SECRET.test(input.agentSecret) || sha256Hex(input.agentSecret) !== input.agentKeySha256)) {
+  if (typeof input.agentSecret !== "string" || !AGENT_SECRET.test(input.agentSecret) || sha256Hex(input.agentSecret) !== input.agentKeySha256) {
     return refuse("invalid_agent_key", "The agent key does not match the one the payer signed for.");
   }
   if (!input.terms) return refuse("terms_required", "The payer's authorization must name the Budget's terms.");
   const contact = { ...(input.contact.email ? { email: input.contact.email } : {}), ...(input.contact.webhook ? { webhook: input.contact.webhook } : {}) };
-  let authorization: NonNullable<SpenderRecord["authorization"]>;
-  if (commitment) {
-    if (input.network !== "solana-devnet") return refuse("not_the_payer", "A Budget bought by QR is not offered on this network yet.");
-    // The nonce was checked to give this Budget above; it must also be the one these terms give.
-    if (commitmentProblem({ ...input, providers, contact })) return refuse("budget_mismatch", "The Budget's address does not commit to these terms.");
-    authorization = { issuedAt: input.issuedAt, kind: "commitment" };
-  } else {
-    const signature = decodeSignature(typeof input.signature === "string" ? input.signature : "");
-    const message = relayAuthorizationMessage({ ...input, providers, contact });
-    let signedByPayer = false;
-    try {
-      signedByPayer = signature !== undefined && ed25519Verify(new PublicKey(input.payer), message, signature);
-    } catch {
-      signedByPayer = false;
-    }
-    if (!signedByPayer || !signature) {
-      return refuse("not_the_payer", "The authorization is not signed by the payer's wallet.");
-    }
-    authorization = { issuedAt: input.issuedAt, signature: Buffer.from(signature).toString("base64") };
+  const signature = decodeSignature(input.signature);
+  const message = relayAuthorizationMessage({ ...input, providers, contact });
+  let signedByPayer = false;
+  try {
+    signedByPayer = signature !== undefined && ed25519Verify(new PublicKey(input.payer), message, signature);
+  } catch {
+    signedByPayer = false;
   }
+  if (!signedByPayer || !signature) {
+    return refuse("not_the_payer", "The authorization is not signed by the payer's wallet.");
+  }
+  const authorization = { issuedAt: input.issuedAt, signature: Buffer.from(signature).toString("base64") };
   const record: SpenderRecord = {
     id: recordIdFor(input.network, input.budget),
     spender: (await p256SpenderAddress(deps.signer.publicKey)).toBase58(),
@@ -444,7 +434,7 @@ export async function createSpender<S extends string | undefined = string>(
       spenderMayWaive: input.terms.spenderMayWaive,
     },
     authorization,
-    agentSecretSha256: input.agentSecret === undefined ? input.agentKeySha256 : sha256Hex(input.agentSecret),
+    agentSecretSha256: sha256Hex(input.agentSecret),
     seen: {},
     version: 1,
     createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
@@ -456,6 +446,164 @@ export async function createSpender<S extends string | undefined = string>(
       : refuse("store_unavailable", "The Budget record could not be stored. Nothing was made; try again.");
   }
   return { ok: true, record, agentSecret: input.agentSecret };
+}
+
+/**
+ * The pending record of a Budget bought by QR (#1375, #1489), made when the
+ * phone wallet asks for the open transaction. It names no alert contact and
+ * no agent key (`authorization.kind = "qr-unclaimed"`), so nothing can be
+ * approved for it until the payer claims it (`claimQrSpender`). The Budget's
+ * address must commit to these terms (`budgetQrCommitmentNonce`).
+ */
+export async function createUnclaimedQrSpender(
+  input: QrCommitment & { budget: string; nonce: string; issuedAt: number; programId: PublicKey },
+  deps: CustodyDeps,
+): Promise<{ ok: true; record: SpenderRecord } | CustodyFailure> {
+  if (!deps.signer) return refuse("custody_not_configured", "Budget spending is not set up: BUDGET_SPENDER_KMS_ISSUER_ID or BUDGET_SPENDER_P256_PUBLIC_KEY is missing.");
+  if (!BASE58.test(input.payer)) return refuse("invalid_payer", "The payer is not a Solana address.");
+  if (!BASE58.test(input.budget)) return refuse("invalid_budget", "The Budget is not a Solana address.");
+  if (input.network !== "solana-devnet" && input.network !== "solana-mainnet-beta") return refuse("invalid_network", "Unknown network.");
+  if (!/^[0-9a-f]{32}$/.test(input.ticket)) return refuse("invalid_request", "The QR's ticket is not valid.");
+  if (input.terms.programId !== input.programId.toBase58() || input.programId.toBase58() !== budgetProgramIdFor(input.network).toBase58()) return refuse("budget_mismatch", "A Budget bought by QR must be under RAP's own program.");
+  const badTerms = budgetTermsProblem(input);
+  if (badTerms) return refuse("invalid_terms", `The Budget's terms are refused: ${badTerms}.`);
+  const providers = [...new Set(input.providers ?? [])].sort();
+  if (providers.length === 0) return refuse("providers_required", "Name the providers this Budget may pay: a relay Budget needs an allowlist.");
+  if (providers.length > BUDGET_ALLOWLIST_LEN) return refuse("too_many_providers", `A Budget's allowlist holds at most ${BUDGET_ALLOWLIST_LEN} providers.`);
+  if (providers.some((p) => !BASE58.test(p))) return refuse("invalid_payee", "A provider is not a Solana address.");
+  if (typeof input.maxReserve !== "bigint" || input.maxReserve <= BigInt(0) || input.maxReserve > U64_MAX) return refuse("invalid_amount", "The maximum reserve is not a positive u64.");
+  let ownBudget = false;
+  try {
+    ownBudget = /^[0-9a-f]{32}$/.test(input.nonce) && budgetAddress(new PublicKey(input.payer), Buffer.from(input.nonce, "hex"), input.programId).toBase58() === input.budget;
+  } catch {
+    ownBudget = false;
+  }
+  if (!ownBudget || qrCommitmentProblem({ ...input, providers })) return refuse("budget_mismatch", "The Budget's address does not commit to these terms.");
+  const record: SpenderRecord = {
+    id: recordIdFor(input.network, input.budget),
+    spender: (await p256SpenderAddress(deps.signer.publicKey)).toBase58(),
+    spenderKey: Buffer.from(deps.signer.publicKey).toString("hex"),
+    payer: input.payer,
+    network: input.network,
+    status: "pending",
+    budget: input.budget,
+    contact: {},
+    expectedPayees: providers,
+    maxReserve: input.maxReserve.toString(),
+    terms: {
+      site: input.terms.site,
+      programId: input.terms.programId,
+      mint: input.terms.mint,
+      tokenName: input.terms.tokenName,
+      total: input.terms.total.toString(),
+      judge: input.terms.judge,
+      openSlots: input.terms.openSlots.toString(),
+      disputeSlots: input.terms.disputeSlots.toString(),
+      judgeSlots: input.terms.judgeSlots.toString(),
+      spenderMayWaive: input.terms.spenderMayWaive,
+    },
+    authorization: { issuedAt: input.issuedAt, kind: "qr-unclaimed" },
+    qrTicket: input.ticket,
+    seen: {},
+    version: 1,
+    createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
+  };
+  const created = await deps.store.create(record);
+  if (!created.ok) {
+    return created.code === "budget_taken"
+      ? refuse("budget_taken", "The relay already holds a record for that Budget.")
+      : refuse("store_unavailable", "The Budget record could not be stored. Nothing was made; try again.");
+  }
+  return { ok: true, record };
+}
+
+/** What the payer signs to claim an unclaimed QR record's key: the ordinary authorization, with the payer's own contact and key. */
+export function qrClaimAuthorization(record: SpenderRecord, claim: { email: string; agentKeySha256: string; issuedAt: number }): RelayAuthorization | undefined {
+  if (record.authorization?.kind !== "qr-unclaimed" || !record.terms || !record.budget || !record.maxReserve) return undefined;
+  const t = record.terms;
+  try {
+    return {
+      network: record.network,
+      payer: record.payer,
+      budget: record.budget,
+      providers: record.expectedPayees,
+      maxReserve: BigInt(record.maxReserve),
+      contact: { email: claim.email },
+      issuedAt: claim.issuedAt,
+      terms: { ...t, total: BigInt(t.total), openSlots: BigInt(t.openSlots), disputeSlots: BigInt(t.disputeSlots), judgeSlots: BigInt(t.judgeSlots) },
+      agentKeySha256: claim.agentKeySha256,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** How long after the QR was made its payer may claim the key: the pending window. */
+export const QR_CLAIM_SECONDS = PENDING_MAX_AGE_SECONDS;
+
+/**
+ * The payer claims the key of a Budget it bought by QR (#1489): its wallet
+ * signs `relayAuthorizationMessage` naming its own alert contact and the hash
+ * of a key made on its own device. Checked: the record is still unclaimed and
+ * inside the claim window, the address commits to the record's terms, the
+ * signature is the payer's, and the Budget is open on chain. The record then
+ * holds that signature like any signed record; `activateSpender` switches it
+ * on once the open is finalized. The relay never sees the key itself.
+ */
+export async function claimQrSpender(
+  input: { id: string; email: string; agentKeySha256: string; issuedAt: number; signature: string; programId: PublicKey },
+  deps: CustodyDeps,
+): Promise<{ ok: true; record: SpenderRecord } | CustodyFailure> {
+  if (!deps.chain) return refuse("chain_unavailable", "The relay has no RPC to read the Budget from.");
+  let record: SpenderRecord | undefined;
+  try {
+    record = await deps.store.byId(input.id);
+  } catch {
+    return refuse("store_unavailable", "The Budget could not be looked up; try again.");
+  }
+  if (!record) return refuse("unknown_budget_key", "No Budget bought by QR has that address.");
+  if (record.authorization?.kind !== "qr-unclaimed" || record.status !== "pending" || !record.qrTicket) return refuse("already_claimed", "This Budget's key has already been claimed, or it was not bought by QR.");
+  const nowS = Math.floor((deps.nowMs ?? Date.now()) / 1000);
+  if (nowS > record.authorization.issuedAt + QR_CLAIM_SECONDS) return refuse("claim_expired", "The time to claim this Budget's key has passed. Close the Budget from your wallet's page on the Budget site to get your funds back.");
+  if (!Number.isInteger(input.issuedAt) || input.issuedAt < nowS - AUTHORIZATION_MAX_AGE_SECONDS || input.issuedAt > nowS + AUTHORIZATION_MAX_AHEAD_SECONDS) return refuse("authorization_expired", "The signature is too old (or dated ahead): sign again.");
+  if (!/^[0-9a-f]{64}$/.test(input.agentKeySha256)) return refuse("invalid_agent_key", "The agent key's hash is not valid.");
+  const contact = { email: input.email.trim() };
+  const problem = contactProblem(contact);
+  if (problem) return refuse("contact_required", problem);
+  const unreachable = alertConfigProblem(contact, deps.env ?? process.env);
+  if (unreachable) return refuse("alerts_not_configured", unreachable);
+  const a = qrClaimAuthorization(record, { ...input, email: contact.email });
+  if (!a) return refuse("record_untrusted", "The Budget's record is incomplete.");
+  if (record.id !== recordIdFor(a.network, a.budget) || a.terms.programId !== input.programId.toBase58() || qrCommitmentProblem({ ...a, ticket: record.qrTicket })) {
+    return refuse("record_untrusted", "The Budget's record does not match its address. Nothing was claimed; close the Budget to get your funds back.");
+  }
+  const signature = decodeSignature(input.signature);
+  let signedByPayer = false;
+  try {
+    signedByPayer = signature !== undefined && ed25519Verify(new PublicKey(record.payer), relayAuthorizationMessage(a), signature);
+  } catch {
+    signedByPayer = false;
+  }
+  if (!signedByPayer || !signature) return refuse("not_the_payer", "Only the wallet that paid for this Budget can claim its key.");
+  let account;
+  try {
+    if ((await deps.chain.genesisHash()) !== GENESIS_HASH[record.network]) return refuse("wrong_cluster", "The relay's RPC does not serve this Budget's network.");
+    account = await deps.chain.readAccount(new PublicKey(record.budget!), "confirmed");
+  } catch {
+    return refuse("chain_unavailable", "The relay could not read the chain; try again.");
+  }
+  if (!account || !account.owner.equals(input.programId)) return refuse("budget_not_found", "The Budget is not open on chain yet. Wait until your wallet shows the payment, then claim again.");
+  const claimed: SpenderRecord = {
+    ...record,
+    contact,
+    authorization: { issuedAt: input.issuedAt, signature: Buffer.from(signature).toString("base64") },
+    agentSecretSha256: input.agentKeySha256,
+    version: record.version + 1,
+  };
+  const written = await deps.store.update(claimed);
+  if (!written.ok) return refuse("already_claimed", "This Budget's key has already been claimed.");
+  // Activation follows as on the connect-wallet path: the page polls `/activate` until the open is finalized.
+  return { ok: true, record: claimed };
 }
 
 const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
@@ -477,6 +625,7 @@ export async function activateSpender(
   // Only a pending record activates: a frozen one (an incident froze it before the payer opened) stays frozen.
   if (record.status !== "pending") return refuse("not_pending", `This Budget record is ${record.status}.`);
   if (!record.budget || !record.authorization) return refuse("not_authorized", "This record has no payer authorization (made before audit round 5): make a new one.");
+  if (record.authorization.kind === "qr-unclaimed") return refuse("not_claimed", "The payer has not claimed this Budget's key yet.");
   if (Math.floor((deps.nowMs ?? Date.now()) / 1000) > record.authorization.issuedAt + PENDING_MAX_AGE_SECONDS) {
     return refuse("authorization_expired", "The payer signed for this Budget over an hour ago and it was not opened in time: sign a new authorization with a new nonce.");
   }
