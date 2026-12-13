@@ -261,7 +261,7 @@ test("config: a decision provider needs a price per decision and Budgets, and no
     return parsed.ok ? [] : parsed.errors;
   };
   assert.deepEqual(errors({}), []);
-  assert.ok(errors({ budgets: { enabled: false } }).some((e) => e.startsWith("budgets.enabled: a decision provider is paid from Budgets only")));
+  assert.ok(errors({ budgets: { enabled: false } }).some((e) => e.startsWith("budgets.enabled: a decision provider takes no lock and is paid from Budgets first")));
   assert.ok(errors({ budgets: undefined }).some((e) => e.startsWith("budgets.enabled:")));
   assert.ok(errors({ price: { currency: "USDC" } }).some((e) => e.startsWith("price.perDecision:")));
   assert.ok(errors({ price: { currency: "USDC", perDecision: "0" } }).some((e) => e.startsWith("price.perDecision:")));

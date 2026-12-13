@@ -32,10 +32,12 @@ export function standardPaymentLabels(stated: unknown): StandardPaymentLabel[] {
 }
 
 /** One sentence for the listing: which standard payments, and what they do not carry. */
-export function standardPaymentSummary(labels: readonly StandardPaymentLabel[]): string {
+export function standardPaymentSummary(labels: readonly StandardPaymentLabel[], options: { decision?: boolean } = {}): string {
   if (labels.length === 0) return ""
   const names = labels.map((label) => label.name)
   const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+  // A decision provider sells one answer at one price: there are no unused tokens to speak of.
+  if (options.decision) return `Also takes ${list}. These are direct payments, not RAP escrow: no judge and no rating. You pay the price of one decision; it comes back if the answer does not fit.`
   const refunding = labels.filter((label) => label.refundOfUnusedTokens).map((label) => label.name)
   const fixed = labels.length - refunding.length
   const refund = refunding.length === 0

@@ -48,7 +48,7 @@ function fakeSettler(over: { verify?: ExactVerdict; settle?: ExactSettled | Erro
   return settler;
 }
 
-function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; settler?: ReturnType<typeof fakeSettler> | null; journal?: ExactJournal; upstreamError?: Error } = {}) {
+function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; settler?: ReturnType<typeof fakeSettler> | null; journal?: ExactJournal; upstreamError?: Error; replies?: string[] } = {}) {
   const chain = options.chain ?? fakeChain(null);
   const settler = options.settler === null ? undefined : options.settler ?? fakeSettler();
   const clock = { now: NOW };
@@ -58,7 +58,7 @@ function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>;
       upstream.calls += 1;
       settler?.events.push("model");
       if (options.upstreamError) throw options.upstreamError;
-      return { id: "c1", choices: [{ message: { role: "assistant", content: "hello" } }], usage: { prompt_tokens: 120, completion_tokens: 33 } };
+      return { id: "c1", choices: [{ message: { role: "assistant", content: options.replies?.shift() ?? "hello" } }], usage: { prompt_tokens: 120, completion_tokens: 33 } };
     },
   };
   const journal = options.journal ?? new MemoryExactJournal();
@@ -434,4 +434,80 @@ test("exact: the config takes it for USDC chat providers only, and says what it 
   assert.equal(config().exact.enabled, false);
   assert.equal((providerMetadata(config()) as { payments?: unknown }).payments, undefined);
   assert.deepEqual((providerMetadata(config(EXACT_ON)) as { payments?: unknown }).payments, { exact: { scheme: "exact", rail: "x402-exact", refundOfUnusedTokens: false, judge: false, rating: false } });
+});
+
+// A decision provider (#1420) with `exact` switched on: one decision at its fixed price, no lock offered.
+const DECIDER: Partial<ProviderConfigFile> = { decision: { answers: ["spam", "not_spam"] }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true }, payments: { exact: { enabled: true } } } as Partial<ProviderConfigFile>;
+const ASK = JSON.stringify({ input: "WIN A FREE CRUISE, click now" });
+
+test("RAP-X402EXACT-S1: a decision provider offers exact at the price of one decision, with no RAP escrow lock", async () => {
+  const { call, settler } = setup({ file: DECIDER });
+  const response = await call({}, ASK);
+  assert.equal(response.status, 402);
+  // No lock is offered in the old headers either.
+  assert.equal(response.headers.get("x402-request"), null);
+  const offered = decodePaymentRequired(response.headers.get("payment-required")!)!.accepts;
+  assert.deepEqual(offered.map((entry) => entry.scheme), [EXACT_SCHEME]);
+  // 0.0002 USDC: one decision, whatever the input's length.
+  assert.equal(offered[0]!.amount, "200");
+  assert.deepEqual((offered[0]!.extra as { splits: unknown[] }).splits, [{ payTo: ESCROW_PROTOCOL_TREASURY.toBase58(), amount: "5", memo: "RAP fee" }]);
+  assert.deepEqual(settler.events, []);
+  const metadata = providerMetadata(config(DECIDER)) as { pricing: { settlement: string }; payments: Record<string, unknown> };
+  assert.equal(metadata.pricing.settlement, "budget");
+  assert.deepEqual(Object.keys(metadata.payments), ["exact"]);
+});
+
+test("RAP-X402EXACT-S1: a paid decision is taken first, answered in the declared shape and receipted at one decision", async () => {
+  const { call, settler, journal } = setup({ file: DECIDER, replies: ["spam"] });
+  const offer = await exactOffer(call, ASK);
+  const response = await pay(call, offer, ASK);
+  assert.equal(response.status, 200);
+  assert.deepEqual(settler.events, ["verify", "settle", "model"]);
+  const body = (await response.json()) as { choices: { message: { content: string } }[]; reddi: { decision: Record<string, unknown>; payment: Record<string, unknown> } };
+  assert.deepEqual(JSON.parse(body.choices[0]!.message.content), { answer: "spam" });
+  assert.equal(body.reddi.decision.answer, "spam");
+  assert.equal(body.reddi.decision.decisions, 1);
+  assert.equal(body.reddi.payment.rail, "x402-exact");
+  assert.equal(body.reddi.payment.charged, "0.0002");
+  assert.equal(body.reddi.payment.fee, "0.000005");
+  // Counted as the budget path counts it: input free, one decision of output.
+  assert.equal(body.reddi.payment.inputTokens, 0);
+  assert.equal(body.reddi.payment.outputTokens, 1000);
+  const signed = JSON.parse(Buffer.from(response.headers.get(PROVIDER_RECEIPT_HEADER)!, "base64url").toString("utf8")) as { receipt: { payment: { amount: string } } };
+  assert.equal(verifyReddiReceiptV2(signed, { providerId: provider.publicKey.toBase58() }).ok, true);
+  assert.equal(signed.receipt.payment.amount, "200");
+  assert.deepEqual(await journal.unfinished(), []);
+});
+
+test("RAP-X402EXACT-S3: a paid decision whose answer is not a declared one is sent back in full and counted against the hourly limit", async () => {
+  const { call, chain, upstream, journal, logs } = setup({ file: { ...DECIDER, payments: { exact: { enabled: true, maxFailedSettlesPerHour: 1 } } }, replies: ["maybe", "who knows"] });
+  const offer = await exactOffer(call, ASK);
+  const response = await pay(call, offer, ASK);
+  assert.equal(response.status, 502);
+  const body = (await response.json()) as { error: { code: string }; charged: boolean; refundSignature: string };
+  assert.equal(body.error.code, "decision_invalid");
+  assert.equal(body.charged, false);
+  // Asked twice, then the whole amount goes back by transfer.
+  assert.equal(upstream.calls, 2);
+  assert.equal(chain.sent.length, 1);
+  assert.equal(body.refundSignature.length > 0, true);
+  assert.equal(decodePaymentResponse(response.headers.get("payment-response")!)!.success, false);
+  assert.deepEqual(await journal.unfinished(), []);
+  assert.ok(logs.some((entry) => entry.event === "decision_invalid" && entry.rail === "x402-exact"));
+  // The limit of one an hour is reached: exact is not offered again for now, so bad answers cannot drain the wallet's SOL.
+  const after = await call({}, ASK);
+  assert.equal(after.status, 402);
+  assert.deepEqual(decodePaymentRequired(after.headers.get("payment-required")!)!.accepts, []);
+});
+
+test("RAP-X402EXACT-S2: a decision provider refuses over-long input before any payment, and a lock header gets the standard offer too", async () => {
+  const { call, settler } = setup({ file: { ...DECIDER, decision: { answers: ["spam", "not_spam"], maxInputChars: 20 } } as Partial<ProviderConfigFile> });
+  const offer = await exactOffer(call, JSON.stringify({ input: "short" }));
+  const long = await pay(call, offer, ASK);
+  assert.equal(long.status, 413);
+  assert.deepEqual(settler.events, []);
+  const locked = await call({ "x402-payment": JSON.stringify({ settlement: "metered-escrow", escrow: buyer.toBase58(), payer: buyer.toBase58(), nonce: "n" }) }, JSON.stringify({ input: "short" }));
+  assert.equal(locked.status, 402);
+  assert.equal(((await locked.json()) as { error: { code: string } }).error.code, "budget_required");
+  assert.deepEqual(decodePaymentRequired(locked.headers.get("payment-required")!)!.accepts.map((entry) => entry.scheme), [EXACT_SCHEME]);
 });

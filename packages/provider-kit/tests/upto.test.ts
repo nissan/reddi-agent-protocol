@@ -96,7 +96,7 @@ function sealOnClose(chain: FakeChain): void {
   };
 }
 
-function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; desk?: Parameters<typeof fakeDesk>[1]; noDesk?: boolean; journal?: UptoJournal; upstreamError?: Error; usage?: { prompt_tokens: number; completion_tokens: number } } = {}) {
+function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; desk?: Parameters<typeof fakeDesk>[1]; noDesk?: boolean; journal?: UptoJournal; upstreamError?: Error; replies?: string[]; usage?: { prompt_tokens: number; completion_tokens: number } } = {}) {
   const chain = options.chain ?? fakeChain(null);
   sealOnClose(chain);
   const desk = fakeDesk(chain, options.desk);
@@ -107,7 +107,7 @@ function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>;
       upstream.calls += 1;
       desk.events.push("model");
       if (options.upstreamError) throw options.upstreamError;
-      return { id: "c1", choices: [{ message: { role: "assistant", content: "hello" } }], usage: options.usage ?? { prompt_tokens: 120, completion_tokens: 33 } };
+      return { id: "c1", choices: [{ message: { role: "assistant", content: options.replies?.shift() ?? "hello" } }], usage: options.usage ?? { prompt_tokens: 120, completion_tokens: 33 } };
     },
   };
   const journal = options.journal ?? new MemoryUptoJournal();
@@ -493,4 +493,39 @@ test("upto: the file journal keeps one line an event, private to the owner, and 
   const written = readFileSync(path, "utf8");
   assert.ok(!written.includes("xxxx"));
   assert.equal(written.trim().split("\n").length, 4);
+});
+
+// A decision provider (#1420) with `upto` switched on: the ceiling is one decision, claimed whole for a valid answer and not at all otherwise.
+const DECIDER = { decision: { answers: ["spam", "not_spam"] }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true }, payments: { upto: { enabled: true } } } as Partial<ProviderConfigFile>;
+const ASK = JSON.stringify({ input: "WIN A FREE CRUISE, click now" });
+
+test("RAP-X402UPTO-BUILD-S1: a decision provider is paid one decision through a channel, and offers no RAP escrow lock", async () => {
+  const { call, chain } = setup({ file: DECIDER, replies: ["not_spam"] });
+  const offered = await accepts(call, ASK);
+  assert.deepEqual(offered.map((entry) => entry.scheme), ["upto"]);
+  assert.equal(offered[0]!.amount, "200");
+  const response = await pay(call, payment(offered[0]!).header, ASK);
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as { reddi: { decision: { answer: string }; payment: Record<string, unknown> } };
+  assert.equal(body.reddi.decision.answer, "not_spam");
+  assert.equal(body.reddi.payment.charged, "0.0002");
+  assert.equal(body.reddi.payment.refund, "0");
+  const settle = decodePaymentResponse(response.headers.get("payment-response")!)!;
+  assert.equal(settle.amount, "200");
+  // One claim: the whole ceiling, with the fee in it.
+  assert.equal(chain.sent.length, 1);
+});
+
+test("RAP-X402UPTO-BUILD-S3: a decision whose answer is not a declared one closes the channel at zero", async () => {
+  const { call, chain, upstream } = setup({ file: DECIDER, replies: ["maybe", "perhaps"] });
+  const offer = await uptoOffer(call, ASK);
+  const response = await pay(call, payment(offer).header, ASK);
+  assert.equal(response.status, 502);
+  const body = (await response.json()) as { error: { code: string }; charged: boolean; returnTransaction: string };
+  assert.equal(body.error.code, "decision_invalid");
+  assert.equal(body.charged, false);
+  assert.equal(upstream.calls, 2);
+  // Closed with a voucher for nothing: no fee transfer rides in it.
+  assert.equal(chain.sent.length, 1);
+  assert.equal(chain.sent[0]!.some((ix) => isTransfer(ix)), false);
 });
