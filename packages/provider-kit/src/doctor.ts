@@ -5,12 +5,13 @@
  * what to do.
  */
 import { accessSync, constants, existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { PublicKey } from "@solana/web3.js";
 import { checkProviderCluster, checkTokenAccount, checkTreasuryReadiness, ESCROW_PROTOCOL_TREASURY, token2022MintPosture, treasuryTokenAccount } from "@redditech/x402-solana";
 import type { ProviderChain } from "./chain.js";
 import { isSolTerms, priceSummary, SOLANA_CLI_DEFAULT_KEY, type ProviderConfig } from "./config.js";
+import { mediaPriceText } from "./media-config.js";
 import type { ProviderKeyResult } from "./keys.js";
 import { agentAddress, readAgentRecord } from "./registry.js";
 import { ADL_PATH, maxPerCall, providerAdlText } from "./adl.js";
@@ -101,7 +102,7 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
   const done = () => ({ ok: checks.every((c) => c.status !== "fail"), checks });
 
   if (config.media) {
-    const perUnit = config.media.kind === "image" ? `${terms.price.outputPerMillion} ${terms.price.currency} per million images, at most ${config.media.limits.maxCount} a job` : `${terms.price.outputPerMillion} ${terms.price.currency} per million milliseconds, at most ${config.media.limits.maxSeconds} s a job`;
+    const perUnit = `${mediaPriceText(config.media.kind, terms.price.outputPerMillion, terms.price.currency)}, at most ${config.media.kind === "image" ? config.media.limits.maxCount : `${config.media.limits.maxSeconds} s`} a job`;
     add({ name: "Configuration", status: "pass", detail: `${config.name}: ${config.media.kind} from ${config.model}, ${perUnit}` });
   } else add({ name: "Configuration", status: "pass", detail: `${config.name}: ${config.model}, ${priceSummary(config)}${config.decision ? `, input up to ${config.decision.maxInputChars} characters` : `, at most ${terms.maxOutputTokens} output tokens a call`}` });
 
@@ -297,9 +298,13 @@ async function mediaChecks(config: ProviderConfig, input: DoctorInput, fetchImpl
     else checks.push({ name: "Media model", status: "pass", detail: `ComfyUI answers (${count(queue.queue_running)} running, ${count(queue.queue_pending)} waiting). No test job was run, because it would use your GPU: try one paid job on devnet before you list` });
     return checks;
   }
+  if (media.adapter.type === "command" && !existsSync(media.adapter.command)) {
+    checks.push({ name: "Media model", status: "fail", detail: "the program media.adapter.command names is not there", fix: "Set media.adapter.command to the full path of the program that makes your results (the interpreter, such as python3, with your script in args)." });
+    return checks;
+  }
   const tried = await desk.tryJob();
   if (!tried.ok) {
-    checks.push({ name: "Media test job", status: "fail", detail: tried.detail, fix: media.adapter.type === "mock" ? "Report this: the mock adapter should always work." : `Check media.adapter.baseUrl and that the model server is running${media.adapter.apiKeyEnv ? `, and ${media.adapter.apiKeyEnv} if it needs a key` : ""}.` });
+    checks.push({ name: "Media test job", status: "fail", detail: tried.detail, fix: media.adapter.type === "mock" ? "Report this: the mock adapter should always work." : media.adapter.type === "command" ? `Run your program by hand with a job file to see what it says; the last failure's output is in ${join(resolve(media.results.dir), "work", "last-error.txt")}. It must exit with 0 and write its ${media.kind} file into the job's "out" folder.` : `Check media.adapter.baseUrl and that the model server is running${media.adapter.apiKeyEnv ? `, and ${media.adapter.apiKeyEnv} if it needs a key` : ""}.` });
     return checks;
   }
   try {

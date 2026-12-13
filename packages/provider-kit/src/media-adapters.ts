@@ -8,7 +8,9 @@
 import { deflateSync } from "node:zlib";
 import { UpstreamError } from "./upstream.js";
 import type { MediaAdapterConfig, MediaConfig } from "./media-config.js";
+import { resolve, join } from "node:path";
 import { createComfyUiAdapter } from "./media-comfyui.js";
+import { createCommandAdapter } from "./media-command.js";
 
 /** A job after the kit's checks: only these fields ever reach an adapter. */
 export type CheckedJob =
@@ -173,10 +175,14 @@ export function createMockMediaAdapter(): MediaAdapter {
   };
 }
 
+/** Where a command adapter's job folders are made: beside the results, never inside the folder files are served from. */
+export const commandWorkDir = (config: MediaConfig) => join(resolve(config.results.dir), "work");
+
 export function mediaAdapterFor(config: MediaConfig): MediaAdapter {
   const a = config.adapter;
   if (a.type === "openai-speech") return createOpenAiSpeechAdapter(a);
   if (a.type === "openai-images") return createOpenAiImagesAdapter(a);
   if (a.type === "comfyui") return createComfyUiAdapter(a);
+  if (a.type === "command") return createCommandAdapter(a, commandWorkDir(config));
   return createMockMediaAdapter();
 }

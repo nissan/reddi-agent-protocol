@@ -25,7 +25,8 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { mediaAdapterFor, type CheckedJob, type MediaAdapter } from "./media-adapters.js";
+import { commandWorkDir, mediaAdapterFor, type CheckedJob, type MediaAdapter } from "./media-adapters.js";
+import { clearCommandWork } from "./media-command.js";
 import { TOKENS_PER_SECOND, type MediaConfig, type MediaKind } from "./media-config.js";
 import { MEDIA_CONTENT_TYPES, measureMediaFile, type MediaFileType } from "./media-measure.js";
 import { UpstreamRefusal, type Upstream, type UpstreamCaller, type UpstreamRequest } from "./upstream.js";
@@ -116,8 +117,8 @@ export function mediaMetadata(media: MediaConfig): Record<string, unknown> {
     job: {
       kind: media.kind,
       prompt: `text, up to ${media.limits.maxPromptChars} characters`,
-      ...(media.kind === "speech" && a.type === "openai-speech" ? { voice: a.voices } : {}),
-      ...(media.kind === "image" ? { count: `1 to ${media.limits.maxCount}`, ...((a.type === "openai-images" || a.type === "comfyui") && a.sizes.length > 0 ? { size: a.sizes } : {}) } : {}),
+      ...(media.kind === "speech" && (a.type === "openai-speech" || (a.type === "command" && a.voices.length > 0)) ? { voice: a.voices } : {}),
+      ...(media.kind === "image" ? { count: `1 to ${media.limits.maxCount}`, ...((a.type === "openai-images" || a.type === "comfyui" || a.type === "command") && a.sizes.length > 0 ? { size: a.sizes } : {}) } : {}),
       ...(media.kind === "video" ? { seconds: `1 to ${media.limits.maxSeconds}` } : {}),
     },
     // What `max_tokens` must cover when a job starts. `maxUnits` always does.
@@ -200,6 +201,8 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
   };
 
   // Restore: the last line for a task wins. A job that was waiting or running when the provider stopped has failed.
+  // Job folders a stopped provider left behind hold prompts: removed before any job runs. Not by `doctor`, which may run beside a live provider.
+  if (!options.inspectOnly && media.adapter.type === "command") clearCommandWork(commandWorkDir(media));
   if (!options.inspectOnly && existsSync(tasksFile)) {
     for (const line of readFileSync(tasksFile, "utf8").split("\n")) {
       if (!line.trim()) continue;
@@ -272,7 +275,8 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
     if (media.refuse.some((phrase) => lowered.includes(phrase))) throw new UpstreamRefusal(422, "job_refused", "This provider does not take this prompt (its own content rules).");
 
     if (media.kind === "speech") {
-      const voices = media.adapter.type === "openai-speech" ? media.adapter.voices : undefined;
+      const voices = media.adapter.type === "openai-speech" || media.adapter.type === "command" ? media.adapter.voices : undefined;
+      if (j.voice !== undefined && voices && voices.length === 0) throw bad("This provider has one voice: leave job.voice out.");
       if (j.voice !== undefined && (typeof j.voice !== "string" || (voices ? !voices.includes(j.voice) : !/^[A-Za-z0-9_.+-]{1,64}$/.test(j.voice)))) throw bad(voices ? `job.voice must be one of ${voices.join(", ")}.` : "job.voice must be a voice name.");
       // The most the script can run, at the slowest the voice reads.
       const worstSeconds = Math.ceil(prompt.length / limits.minCharsPerSecond);
@@ -282,7 +286,7 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
     if (media.kind === "image") {
       const count = j.count === undefined ? 1 : j.count;
       if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 || count > limits.maxCount) throw bad(`job.count must be a whole number from 1 to ${limits.maxCount}.`);
-      const sizes = media.adapter.type === "openai-images" || media.adapter.type === "comfyui" ? media.adapter.sizes : undefined;
+      const sizes = media.adapter.type === "openai-images" || media.adapter.type === "comfyui" || media.adapter.type === "command" ? media.adapter.sizes : undefined;
       if (j.size !== undefined && sizes && sizes.length === 0) throw bad("This provider makes one size: leave job.size out.");
       if (j.size !== undefined && (typeof j.size !== "string" || (sizes ? !sizes.includes(j.size) : !/^[1-9]\d{1,3}x[1-9]\d{1,3}$/.test(j.size)))) throw bad(sizes ? `job.size must be one of ${sizes.join(", ")}.` : "job.size must be a size such as 512x512.");
       return { job: { kind: "image", prompt, count, ...(typeof j.size === "string" ? { size: j.size } : {}) }, worstUnits: count };
