@@ -19,7 +19,7 @@ Latest record: [RESULTS.md](RESULTS.md).
 | `pay-kit-x402` | `@solana/pay-kit` client | x402 |
 | `pay-kit-mpp` | `@solana/pay-kit` client | MPP `charge` |
 | `x402-fetch-rap-escrow` | `@x402/fetch` + RAP's escrow scheme (`@redditech/x402-solana/x402-v2`) | x402 version 2, `rap-escrow` (#1428) |
-| `pay-cli` | the `pay` CLI | by hand, on a Mac with Touch ID |
+| `pay-cli` | the `pay` CLI | by hand, on a machine with the `pay` CLI |
 
 Each client is set up the way its own documentation shows. Every row but `x402-fetch-rap-escrow` has
 nothing from RAP registered; that row is the unmodified standard x402 client with RAP's escrow scheme
@@ -70,7 +70,7 @@ npm run devnet -- --url https://<a devnet RAP provider> --rpc <devnet RPC url> -
 - `--only x402-fetch-exact,pay-kit-mpp` runs some rows.
 - Nothing is written: the table is printed, to be pasted on the issue it is evidence for.
 
-The `pay` CLI row is run by hand on a Mac (the command is in the table) and its outcome is typed into
+The `pay` CLI row is run by hand (the command is in the table) and its outcome is typed into
 the `manual` section of `results.json`; `npm run record` keeps a hand-recorded row.
 
 ## Outcomes
