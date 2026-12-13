@@ -23,6 +23,8 @@ import {
   budgetQrEnabled,
   buildBudgetQrTransaction,
   findBudgetQr,
+  BUDGET_QR_FIND_PAYERS,
+  BUDGET_QR_FIND_SIGNATURES,
   MEMO_PROGRAM_ID,
   openBudgetQrTicket,
   prepareBudgetQr,
@@ -497,6 +499,31 @@ describe("Budget QR: the page finds its Budget (RAP-TUT-PAY-S1)", () => {
     // The payer's wallet named the reference but no Budget is open at the address: keep waiting.
     expect(await find(chainWith([{ signature: "s1", payer: wallet.toBase58() }]))).toEqual({ ok: true, state: "waiting" });
     expect(await find(chainWith([{ signature: "junk", payer: stranger }]))).toEqual({ ok: true, state: "waiting" });
+  });
+
+  it("still finds the payer's open under any number of newer transactions from strangers, and stops after a few fee payers", async () => {
+    const prepared = prepare();
+    const wallet = Keypair.generate().publicKey;
+    const d = deps();
+    const built = await scan(prepared.ticket, wallet, d);
+    if (!built.ok) throw new Error(built.message);
+    const find = (chain: BudgetQrChain) => findBudgetQr({ token: prepared.ticket, programId: PROGRAM, secret: SECRET, chain, nowMs: NOW_MS + 60_000, env: ENV });
+    const strangers = (n: number) => Array.from({ length: n }, (_, i) => ({ signature: `junk${i}`, payer: Keypair.generate().publicKey.toBase58() }));
+    // Newest first: 200 strangers' transactions landed after the payer's open, which is the oldest.
+    const flooded = chainWith([...strangers(200), { signature: "s1", payer: wallet.toBase58() }], [built.budget]);
+    const read: string[] = [];
+    const counting: BudgetQrChain = { ...flooded, feePayerOf: (signature) => (read.push(signature), flooded.feePayerOf(signature)) };
+    expect(await find(counting)).toEqual({ ok: true, state: "found", id: built.id, budget: built.budget, payer: wallet.toBase58() });
+    expect(read).toEqual(["s1"]);
+    // Nothing opened: the lookup gives up after BUDGET_QR_FIND_PAYERS different fee payers instead of reading them all.
+    const none = chainWith(strangers(200));
+    const tried: string[] = [];
+    expect(await find({ ...none, feePayerOf: (signature) => (tried.push(signature), none.feePayerOf(signature)) })).toEqual({ ok: true, state: "waiting" });
+    expect(tried).toHaveLength(BUDGET_QR_FIND_PAYERS);
+    // It asks the RPC for as many as one request gives.
+    let limit = 0;
+    await find({ ...none, getSignaturesForAddress: async (_address, options) => ((limit = options.limit), []) });
+    expect(limit).toBe(BUDGET_QR_FIND_SIGNATURES);
   });
 });
 
