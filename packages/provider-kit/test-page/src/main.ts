@@ -347,6 +347,7 @@ function renderDecision() {
   const speed = [d.typicalLatencyMs ? `usually ${d.typicalLatencyMs} ms` : "", d.decisionsPerMinute ? `up to ${d.decisionsPerMinute} a minute` : ""].filter(Boolean).join(", ");
   info.innerHTML = `
     <dl>
+      ${d.question ? `<dt>What it is asked</dt><dd>${escapeHtml(d.question)}</dd>` : ""}
       <dt>Answers it gives</dt><dd>${d.labels.length > 0 ? d.labels.map((label) => `<span class="badge">${escapeHtml(label)}</span>`).join(" ") : escapeHtml(d.answers)}</dd>
       <dt>Price</dt><dd>${escapeHtml(d.pricePerDecision)} ${escapeHtml(d.currency)} a decision, whatever the input's length. An answer that does not fit is not charged.</dd>
       ${speed ? `<dt>Speed</dt><dd>${escapeHtml(speed)}, as the provider states it</dd>` : ""}
@@ -385,6 +386,7 @@ async function sendPrompt() {
       turn.innerHTML = `
         <p class="you"><strong>You:</strong> ${escapeHtml(prompt)}</p>
         <p class="answer">${decided ? `<span class="badge ok decision">${escapeHtml(decided.answer)}</span>` : "Your provider was paid but sent no decision. Check it runs a provider kit version with decision mode."}</p>
+        ${decided?.odds ? `<p class="meta">The model's probabilities: ${escapeHtml(decided.odds)}. They are the model's own, not checked.</p>` : ""}
         <p class="meta">${elapsed} ms from this page${decided?.latencyMs !== undefined ? ` (${decided.latencyMs} ms at the model${decided.attempts > 1 ? `, asked ${decided.attempts} times` : ""})` : ""}
         ${m ? ` · this decision ${m.budget.cost} ${escapeHtml(m.currency)} · used ${m.budget.cumulativeCost} of the ${m.budget.reserved} slice` : ""}
         ${check.ok ? `<span class="badge ok">Receipt verified</span>` : `<span class="badge error">Receipt not verified: ${escapeHtml(check.reason)}</span>`}</p>`;

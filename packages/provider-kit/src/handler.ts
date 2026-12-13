@@ -105,7 +105,7 @@ import { BUSY_MESSAGES, Capacity, CONCURRENT_RETRY_SECONDS, ConcurrencyGate, GPU
 import { createBusyProbe, type BusyProbe } from "./busy.js";
 import { MemoryHeldAnswerStore, MemoryLockLease, type HeldAnswerStore, type HeldCall, type LockLease } from "./state.js";
 import { MEDIA_PATH_PREFIX, mediaMetadata } from "./media.js";
-import { DECISION_TOKENS_PER_UNIT, DecisionInvalidError, decisionInputChars, decisionMessages, decisionMetadata, decisionResponseFormat, readDecision } from "./decision.js";
+import { DECISION_TOKENS_PER_UNIT, DecisionInvalidError, decisionInputChars, decisionMessages, decisionMetadata, decisionResponseFormat, decisionState, readDecision, readSystemOneAnswer, systemOneQuestion } from "./decision.js";
 import { BUDGET_PAYMENT_HEADER, BUDGET_RESERVE_HEADER, BUDGET_SIGNATURE_HEADER, budgetLeaseKey, budgetSweepKey, createBudgetDesk, MemoryBudgetSliceStore, type BudgetSliceStore } from "./budgets.js";
 import { reservationAddress } from "@redditech/x402-solana/budget";
 import { decodePauseState, PAUSE_STATE_LEN, PAUSED_MESSAGE, pauseAddress } from "@redditech/x402-solana/pause";
@@ -381,6 +381,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
   // Decision mode: one price an answer, paid from Budgets only, like SOL.
   const decision = config.decision;
   if (decision && deps.sessions) throw new Error("a decision provider is paid from Budgets only: build the handler without a session ledger");
+  if (decision?.systemOne && !deps.upstream.decide) throw new Error("a System One decision provider needs an upstream that can decide: use createSystemOneUpstream");
   const budgetOnly = solProvider || decision !== undefined;
   const budgetOnlyWhy = decision ? "sells decisions and is paid from Budgets only" : "is paid in SOL from Budgets only";
   const budgetOnlyHow = decision ? `a Budget in ${config.terms.price.currency}` : "a Budget locked in SOL";
@@ -636,10 +637,23 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
    * dropped, since a decision is one price. Throws `DecisionInvalidError`
    * when neither answer fits. The slot is given back either way.
    */
-  const decide = async (messages: UpstreamMessage[]): Promise<{ upstream: Record<string, unknown>; answer: unknown; attempts: number; ms: number }> => {
+  const decide = async (messages: UpstreamMessage[]): Promise<{ upstream: Record<string, unknown>; answer: unknown; attempts: number; ms: number; detail?: Record<string, unknown> }> => {
     const d = decision!;
     const started = nowMs();
     try {
+      if (d.systemOne) {
+        // A System One model is asked once: the same input gives the same answer, so a second ask cannot help.
+        const answered = await deps.upstream.decide!({ model: config.upstream.model, state: decisionState(messages), question: systemOneQuestion(d) });
+        const read = readSystemOneAnswer(d, answered.answer);
+        if (!read.ok) throw new DecisionInvalidError();
+        return {
+          upstream: { id: `systemone-${randomUUID()}`, object: "chat.completion", model: answered.model ?? config.upstream.model, choices: [{ index: 0, message: { role: "assistant", content: read.text }, finish_reason: "stop" }] },
+          answer: read.answer,
+          attempts: 1,
+          ms: nowMs() - started,
+          detail: read.detail,
+        };
+      }
       for (let attempt = 1; attempt <= 2; attempt++) {
         const answered = await deps.upstream.createChatCompletion({
           model: config.upstream.model,
@@ -1086,7 +1100,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       const taken = await capacity.take(nowMs());
       if (!taken.ok) return busy(taken, `Nothing was charged; call ${sequence} can be sent again in ${taken.retryAfterSeconds} seconds.`);
       let upstream: Record<string, unknown>;
-      let decided: { answer: unknown; attempts: number; ms: number } | undefined;
+      let decided: { answer: unknown; attempts: number; ms: number; detail?: Record<string, unknown> } | undefined;
       try {
         if (decision) {
           const made = await decide(c.upstreamMessages);
@@ -1096,7 +1110,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       } catch (error) {
         if (error instanceof DecisionInvalidError) {
           log({ event: "decision_invalid", requestId, budget: slice.budget, sequence });
-          return refuse(502, "decision_invalid", `The model's answer was not one of this provider's declared answers, twice. Nothing was charged; call ${sequence} can be sent again.`, { charged: false });
+          return refuse(502, "decision_invalid", `The model's answer was not one of this provider's declared answers${decision?.systemOne ? "" : ", twice"}. Nothing was charged; call ${sequence} can be sent again.`, { charged: false });
         }
         await noteUpstreamFailure(error);
         if (error instanceof UpstreamRefusal) return refused(error, `Nothing was charged; call ${sequence} can be sent again.`);
@@ -1131,7 +1145,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
         requestId,
         provider: config.wallet,
         model: config.model,
-        ...(decided ? { decision: { answer: decided.answer, unit: "decision", decisions: 1, attempts: decided.attempts, latencyMs: decided.ms } } : {}),
+        ...(decided ? { decision: { answer: decided.answer, unit: "decision", decisions: 1, attempts: decided.attempts, latencyMs: decided.ms, ...(decided.detail ?? {}), ...(decision?.systemOne?.threshold !== undefined ? { threshold: decision.systemOne.threshold } : {}) } } : {}),
         metered: {
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,

@@ -181,6 +181,11 @@ test("a paid decision is read from the answer's reddi block", () => {
   assert.equal(readDecisionAnswer({ reddi: { decision: { answer: { tool: "search" } } } })?.answer, '{"tool":"search"}');
   assert.equal(readDecisionAnswer({ reddi: {} }), undefined);
   assert.equal(readDecisionAnswer({}), undefined);
+  // A System One model's probabilities, highest first; anything that is not a probability is left out.
+  assert.equal(readDecisionAnswer({ reddi: { decision: { answer: "code", attempts: 1, probabilities: { writing: 0.031, code: 0.9, "<b>": 0.069, bad: 7 } } } })?.odds, "code 90% · <b> 6.9% · writing 3.1%");
+  assert.equal(readDecisionAnswer({ reddi: { decision: { answer: false, attempts: 1, probability: 0.65, threshold: 0.8 } } })?.odds, "probability of true 65% (true from 80%)");
+  assert.equal(readDecisionAnswer({ reddi: { decision: { answer: true, attempts: 1, probability: "0.9" } } })?.odds, undefined);
+  assert.equal(readDecisionTerms({ unit: "decision", pricePerDecision: "0.0002", currency: "USDC", answers: { type: "boolean" }, maxInputChars: 2000, systemOne: { question: " Is this safe to act on? " } })?.question, "Is this safe to act on?");
 });
 
 // ---- media jobs (#1419) -------------------------------------------------------
