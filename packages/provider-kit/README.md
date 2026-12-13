@@ -108,6 +108,130 @@ If the GPU behind your model also runs games, ComfyUI or other models, tell the 
 
 RAP's own first-party providers, the video script writer and the humaniser, are set up this way: see [examples/first-party](examples/first-party/README.md) for their configs, prices and an outline of their private instructions.
 
+## Sell speech, images or video
+
+A provider can sell what a media model makes rather than chat answers: speech priced per second, images priced each, or short video priced per second. The kit runs the job, keeps the result on your disk, hands the buyer a download link that expires, and bills what was actually made. There is no gateway to write.
+
+```bash
+rap-provider init --wallet <your wallet> --media speech    # or image, or video
+```
+
+writes a config with a `media` section and a mock model, so you can try the whole flow on devnet before pointing it at a real one:
+
+```json
+"model": "kokoro",
+"price": { "currency": "USDC", "perSecond": "0.02" },
+"media": {
+  "kind": "speech",
+  "adapter": { "type": "openai-speech", "baseUrl": "http://localhost:8880/v1", "model": "kokoro", "voices": ["af_heart", "bm_george"] },
+  "limits": { "maxSeconds": 60 },
+  "results": { "keepHours": 24 }
+},
+"budgets": { "enabled": true }
+```
+
+- `kind` is `speech`, `image` or `video`. One provider sells one kind; run a second provider for a second kind.
+- `adapter` is the model the kit calls. `openai-speech` posts to `<baseUrl>/audio/speech` (Kokoro-FastAPI, LocalAI, a hosted speech API). `openai-images` posts to `<baseUrl>/images/generations` and takes the image inline only (`b64_json`); an answer that carries a link instead is refused, so the kit never fetches an address a model server names. `mock` makes a tone, a flat image or a one-second clip, and is refused on mainnet. A hosted API's key is read from the environment variable `apiKeyEnv` names (default `MEDIA_API_KEY`), never from the config. `comfyui` runs a workflow of your own for images or video; see "ComfyUI" below. `command` runs a program of your own for any model the others do not reach; see "Your own program" below.
+- `price.perSecond` (speech, video) or `price.perImage` replaces the two token prices. The kit states it in your ADL as an output unit: one output token is one millisecond, or one image.
+- A media provider has no `upstream`, no `systemPrompt` and no sessions, and the serverless build refuses a `media` config, since results live on a disk.
+
+### ComfyUI
+
+For images or video from a model on your own GPU, build the workflow in ComfyUI, check it makes what you want to sell, and save it with "Export (API)" next to `provider.json`. Then name which node inputs take the buyer's values, as `"<node id>.<input name>"`:
+
+```json
+"media": {
+  "kind": "video",
+  "adapter": {
+    "type": "comfyui",
+    "baseUrl": "http://127.0.0.1:8188",
+    "workflowFile": "workflow-api.json",
+    "inputs": { "prompt": "6.text", "seed": "3.seed", "frames": "40.length" },
+    "fps": 16
+  },
+  "limits": { "maxSeconds": 5, "jobTimeoutSeconds": 900 }
+}
+```
+
+- `inputs.prompt` is required. `seed` gets a fresh random number for each job. For images, `count` is the batch size input (without it set `limits.maxCount` to 1), and `width` and `height` with a `sizes` list (`["1024x1024", "768x1344"]`) let a buyer pick a size; without `sizes` every job is the workflow's own size. For video, `frames` and `fps` are required: a job of 5 seconds at 16 frames a second sets 81 frames.
+- The kit changes those inputs and nothing else. The buyer's prompt goes in as one text value; it cannot add a node, load a file or rewire the workflow. An input that is wired to another node cannot be named.
+- Results are the PNG, JPEG or WebP files (images) or the MP4 file (video) that the job's own save nodes wrote. Set `outputNode` to a save node's id when the workflow saves more than the result, such as previews. A video workflow must save MP4 (ComfyUI's Save Video node does).
+- The job waits in ComfyUI's queue behind your own work, so set `limits.jobTimeoutSeconds` to cover the wait (up to 3600, one hour; a one-call `run` still has about four minutes). A job past its time limit fails uncharged and is taken out of the queue; the kit interrupts ComfyUI only when the running job is its own, never your other renders.
+- Keep ComfyUI on this machine or your own network and never expose its port: only the kit should reach it. `rap-provider doctor` checks ComfyUI answers and reports its queue, but runs no test job, because that would use your GPU. Try one paid job on devnet before you list.
+- While your GPU is busy (`capacity.busyCheck`), new jobs are turned away before a buyer reserves anything, but status and collect of jobs already taken still answer.
+
+### Your own program
+
+For a model no other adapter reaches (a Python script around a voice model, a command-line renderer), the kit can run a program of yours once for each job:
+
+```json
+"media": {
+  "kind": "speech",
+  "adapter": {
+    "type": "command",
+    "command": "/usr/bin/python3",
+    "args": ["/home/me/voice/make.py", "{job}", "{out}"],
+    "passEnv": ["CUDA_VISIBLE_DEVICES"],
+    "voices": ["amy", "joe"]
+  },
+  "limits": { "maxSeconds": 60, "jobTimeoutSeconds": 300 }
+}
+```
+
+- For each job the kit makes a fresh folder and writes the checked job into `job.json`: `{ "kind", "prompt", "voice"?, "count"?, "size"?, "seconds"?, "out", "extensions", "maxFileBytes" }`. Your program reads it, writes its result into the `out` folder, and exits with 0. `{job}` and `{out}` in `args` become those two paths; the same paths are in the environment as `RAP_JOB_FILE` and `RAP_OUT_DIR`.
+- Results are the plain files in `out` with the kind's own types: WAV or FLAC for speech, PNG, JPEG or WebP for images, MP4 for video. Files are taken in name order, as many as the job asked for. Folders, links, other types and anything written elsewhere are ignored. The kit then checks and measures each file itself, so the bill never rests on what the program says.
+- The buyer's prompt is never put on the command line or in the environment, and there is no shell: `command` must be the full path of the program (name the interpreter, with your script in `args`; a `.bat` or `.cmd` file is refused), and `{job}` and `{out}` are the only placeholders. Read the prompt from the job file as text, and do not pass it to a shell or `eval` in your own code.
+- The program gets a small environment: `PATH`, the home and temp folders, the names you list in `passEnv`, and the fixed values in `env`. The kit's own settings (the key path, the RPC address, API keys) are not handed over and cannot be listed.
+- A job past `limits.jobTimeoutSeconds` is stopped, together with every process the program started, and fails uncharged. So does one that exits with an error, writes no usable file, or writes more than the file limit. The buyer is told only that the program could not make the result; its last error output is kept for you in `<results.dir>/work/last-error.txt`.
+- `voices` (speech) and `sizes` (images) list what a buyer may ask for; without them a job that names a voice or a size is refused. Each job folder is deleted when its job ends.
+- The kit cannot sandbox your program: it runs as your user and can do whatever you can. Run the provider as a user that holds nothing else of value, and keep the program's own inputs to the job file.
+- `rap-provider doctor` runs one small unpaid job through the program, which uses your GPU for a moment.
+
+### How a buyer runs a job
+
+A buyer sends the same paid call as for chat, to `POST /v1/chat/completions`, with one JSON instruction as the last user message. Nothing changes in how a call is paid, settled or receipted.
+
+| Instruction | What it does | Charged |
+| --- | --- | --- |
+| `{"action": "start", "job": {"prompt": "..."}}` | Checks the job and queues it. Answers with a task id. | 0 |
+| `{"action": "status", "task": "t_..."}` | `queued`, `running`, `ready` or `failed`. | 0 |
+| `{"action": "collect", "task": "t_..."}` | Download links, sizes, SHA-256 hashes and what was billed. | The measured result, once |
+| `{"action": "run", "job": {"prompt": "..."}}` | All three in one call, for a job that finishes in about four minutes. | The measured result |
+
+A job is `{"prompt": "..."}` plus `voice` for speech, `count` and `size` for images, or `seconds` for video. It takes text only: a job that names a file, a link or reference media is refused.
+
+- **Start, status and collect are paid from a pooled Budget**, because one lock pays for one call and a job is three or more. A buyer paying with a single lock sends `run`. Set `budgets.enabled` to offer the full flow; `doctor` warns when it is off. A media provider asks a Budget for a slice of 2 worst-case calls (`budgets.reserveCalls`, 10 for chat), since a job's calls each allow the whole job's cost.
+- **The buyer's maximum is the `max_tokens` of the call that starts the job**, in output units (milliseconds or images). It must cover the job's worst case, which the refusal states (`max_too_low`), and the bill never passes it.
+- **The bill is what the kit measured**: the length read from the WAV, FLAC or MP4 file, or the number of images that are real PNG, JPEG or WebP files. A file of another type, an empty one, one over `limits.maxFileMb` or one that runs past your limit fails the job, and a failed job is never charged.
+- **Collect is charged once.** Collecting again returns fresh links and charges nothing. A collect whose `max_tokens` is below what the result costs is refused, not discounted.
+- **A task answers only to the Budget that started it.** Another payer's status or collect gets `404 no_such_task`, the same answer as for a task that never was.
+
+### Download links
+
+Results are served at `GET <publicUrl>/v1/media/<task>/<file>?exp=...&sig=...`. The link is signed with a secret the kit makes on first start (`link-secret` in the results folder, readable by you only) and stops working at `exp`: 24 hours by default (`results.linkHours`, up to 168), and never after the file itself is deleted (`results.keepHours`). A changed, expired or made-up link gets `403`; a deleted file gets `404`. Files are sent as downloads with `nosniff` and a sandboxed content policy, so a result can never run as a page on your address. Whoever holds a link can download the file until it expires, so buyers should treat links as private. A web page listed in `cors.allowOrigins` may fetch a result (whole or in ranges) to check its hash and play it; other pages cannot read it. The kit stores the files, their hashes and a hash of each prompt, not the prompt itself.
+
+### Limits that protect your machine
+
+One job runs at a time and the rest wait in a short queue. Each limit can be changed under `media.limits`:
+
+| Setting | Default | What it bounds |
+| --- | --- | --- |
+| `maxSeconds` | 60 speech, 5 video | The longest result. A speech script that could run longer is refused before it starts. |
+| `maxCount` | 4 | Images in one job. |
+| `maxPromptChars` | 2000 | Prompt length. |
+| `maxFileMb` | 50 (up to 200) | One result file. |
+| `jobTimeoutSeconds` | 300 | How long a job may run before it fails, uncharged. |
+| `jobsPerBudget` | 2 | Jobs one Budget may have queued or running. |
+| `uncollectedPerBudget` | 3 | Finished results one Budget may leave uncollected before it must collect (`collect_first`). |
+| `maxQueued` | 8 | Jobs waiting in all. Past it a start gets `503 provider_busy`. |
+| `minCharsPerSecond` | 8 | Speech only: the slowest your voice reads, used for a script's worst-case length. |
+
+`media.results.maxStorageMb` (default 2000) caps the results folder; past it new jobs are refused with `503 storage_full` until old results expire. `media.refuse` is a list of phrases you do not take: a prompt containing one is refused with `422 job_refused` and nothing is charged. It is a plain phrase match for your own house rules, not a content filter.
+
+`rap-provider doctor` runs one tiny unpaid job through your model, checks the file it gets back can be measured and billed, and checks that a signed link downloads and a tampered one is refused.
+
+Good to know: free start and status calls still cost you a little work, which the per-Budget limits bound. A job in the queue does not hold a `capacity.maxConcurrent` slot. If the kit stops while a job runs, that job is marked failed on restart and is not charged.
+
 ## List your provider
 
 Buyers and the app find a provider through two records: the on-chain registry, and the app's listing with your price. One command writes both.
@@ -204,7 +328,9 @@ On mainnet, `register` and `update` also need `--mainnet`, so a real spend is ne
 | `sessions.idleSeconds` | How long a session may sit without a call before the kit settles it. 30 to 3600, default 600. |
 | `sessions.file` | Where open sessions are remembered. Default `.rap-provider/sessions.jsonl`. Keep it on a disk that survives restarts. |
 | `price.outputUnit` | Optional. `{ "unit": "second" \| "image" \| "character" \| "page", "tokensPerUnit": <whole number> }`: what one output unit is when you sell what you make rather than model tokens. Stated in your ADL and public metadata. |
-| `decision` | Off unless set. Decision mode: `{ "answers": <labels \| "boolean" \| { "min", "max" } \| { "schema" }>, "maxInputChars": 2000, "maxModelTokens": 64, "typicalLatencyMs": <optional>, "constrained": true }`. Needs `price.perDecision` and `budgets.enabled`. See "Decision models". |
+| `price.perSecond`, `price.perImage` | For a media provider, in place of the two token prices: what a second of speech or video, or one image, costs. See "Sell speech, images or video". |
+| `media` | Off unless set. Sells speech, images or video as jobs: `kind`, `adapter`, `limits`, `results` (`dir`, default `.rap-provider/media`; `keepHours`; `linkHours`; `maxStorageMb`) and `refuse`. Keep `results.dir` on a disk that survives restarts. See "Sell speech, images or video". |
+| `decision` | Off unless set. Decision mode: `{ "answers": <labels \| "boolean" \| { "min", "max" } \| { "schema" }>, "maxInputChars": 2000, "maxModelTokens": 64, "typicalLatencyMs": <optional>, "constrained": true }`. Needs `price.perDecision` and `budgets.enabled`. With `upstream.provider: "systemone"`: `question` (required), `descriptions` and, for `"boolean"`, `threshold`. See "Decision models". |
 | `price.perDecision` | With `decision` only: the price of one valid answer, as a decimal in `currency`, for example `"0.0002"`. Replaces the per-token prices, `maxOutputTokens` and `outputUnit`. |
 | `budgets.enabled` | `false` by default. Set `true` to take calls paid from pooled budgets, on devnet or mainnet. See "Pooled budgets". |
 | `budgets.minReservation` | The smallest slice you will reserve, in your price currency. Default `0.10`. The program also refuses a slice below 1% of the budget. |
@@ -240,6 +366,35 @@ Some models are not for writing. A small, fast model can answer from a fixed set
 
 The kit promises the shape of an answer. It does not, and cannot, promise the answer is right: say what your model is good at in `description`, and let ratings speak for the rest. `decision.maxModelTokens` (default 64) is the output limit sent to your model; raise it for a model that thinks before it answers, or better, use one that does not. `upstream.mock` answers with the first label, so you can try the whole flow without a model.
 
+### System One decision models: answers with probabilities
+
+A System One decision model is built for this job. It does not write text: it reads an input, is asked one typed question, and answers in a single pass with a probability for each possible answer. Open-weight ones include Cloudflare's Clef and Clef Flash (served by Ollama and LM Studio at `POST /v1/systemone`) and encoder classifiers such as GLiNER2.5-Decide (served by the small server in `examples/systemone-gliner`). Set `upstream.provider` to `"systemone"` and say what the model is asked:
+
+```json
+"model": "clef-flash:9b",
+"upstream": { "provider": "systemone", "baseUrl": "http://localhost:11434/v1", "model": "clef-flash" },
+"decision": {
+  "answers": ["safe", "risky", "block"],
+  "question": "Is this request safe for an agent to act on?",
+  "descriptions": { "safe": "Harmless and reversible", "risky": "Could cost money or data; a person should check", "block": "Harmful or against policy" },
+  "typicalLatencyMs": 150
+},
+"price": { "currency": "USDC", "perDecision": "0.0002" },
+"budgets": { "enabled": true }
+```
+
+- **One question, the same for every input.** `decision.question` is what the model is asked (required, up to 500 characters). `decision.answers` is 2 to 26 labels, or `"boolean"`. `decision.descriptions` says what each label means (or what `true` and `false` mean); a label without one is described by its own name. There is no system prompt: a `systemPrompt`, `decision.constrained`, `decision.maxModelTokens`, a number range, a schema and `upstream.warmUp` are refused, since the model has no text output to steer or limit.
+- **A choice.** The answer is the label the model picked, with the model's probability for every label and its own confidence: `{"answer":"risky","confidence":0.58,"probabilities":{"safe":0.21,"risky":0.71,"block":0.08}}`. `confidence` is whatever the model reports: Clef Flash gives a measure of its own that is lower than the top probability, the GLiNER server gives the top probability.
+- **A yes or no, with your threshold.** For `"boolean"` the model returns the probability of true, and the answer is `true` from `decision.threshold` up (default 0.5; above 0, at most 1). With a threshold of 0.8, a probability of 0.65 is answered `{"answer":false,"probability":0.65}`. The buyer always gets the raw probability, so it can apply a stricter rule of its own.
+- **Still one price, Budgets only.** Everything above about price, input length, Budgets and receipts holds. `reddi.decision` carries the same numbers (`probabilities` and `confidence`, or `probability` and `threshold`).
+- **No charge without a usable answer.** The model is asked once, since the same input gives the same answer. An answer that is not a declared label with a probability from 0 to 1 for every label (or, for a yes or no, not a probability from 0 to 1) fails with `502 decision_invalid`; a model server that is down fails with `502 model_unavailable`. Neither is charged.
+- **What buyers can read before they pay.** The answer schema in your ADL declares the probabilities, and carries your question, each label's description and, for a yes or no, the threshold rule. `/.well-known/reddi-agent.json` and the unpaid `402` say the same under `decision.systemOne`. The test page shows the question, and each answer with its probabilities.
+- **Doctor asks for one test decision.** `rap-provider doctor` sends one short unpaid input to the model and fails if the answer is not in shape, so a chat model named by mistake is caught before a buyer pays.
+
+Probabilities are the model's own. The kit checks they are in range and passes them on; it does not calibrate them, and a confident answer can be wrong. Do not sell a decision as permission to do something: it is one input to the buyer's own rule. Only use weights whose licence lets you sell their answers.
+
+To run GLiNER2.5-Decide (about 2 GB): `pip install "gliner2[local]"`, then `python examples/systemone-gliner/server.py`, and point the kit at `"baseUrl": "http://127.0.0.1:8881/v1", "model": "gliner2.5-decide"`. It listens on this machine only; the kit stays the public door. It answers choice and yes or no questions.
+
 ## Paid in SOL
 
 The escrow has no metered SOL lock for a provider, so a provider priced in `SOL` is paid only from pooled Budgets locked in SOL. It takes no per-call lock and no session: a request without a Budget gets a 402 that offers a Budget slice and no lock, a lock header is refused with `budget_required`, and with `budgets.enabled` off every paid call is refused with `budgets_off`. Its slices are paid out to the wallet itself, so there is no token account to create. Its config has no `mint`, `payoutAccount`, `sessions.enabled`, `refundAccountSubsidy` or `lockBoundDelegations`, and `budgets.minReservation` is in SOL (set it below the default `0.10`, for example `0.001`). The ADL names SOL with no mint, and the listing's price mint is `SOL`.
@@ -254,6 +409,58 @@ RAP_PROVIDER_PAUSED_CURRENCIES=PYUSD rap-provider start
 ```
 
 While your price currency is paused, paid calls are refused with `currency_paused` before any lock is read, no price is offered, and `/.well-known/reddi-agent.json` and `/healthz` report `"acceptingPayments": false`, which is what a listing should show. `rap-provider doctor` shows the pause. Remove the currency from the list and restart to resume. `docs/ESCROW-PAYOUT-SAFETY.md` says when to pause.
+
+## Buyers on the standard x402 client
+
+Your 402 also carries the standard x402 version 2 header `PAYMENT-REQUIRED`. It offers the same metered escrow lock under the scheme name `rap-escrow`, on the CAIP-2 network id, with the token, your wallet, the maximum to lock and the hash of the request. A buyer whose agent uses the standard x402 client (`@x402/fetch`) adds RAP's scheme from `@redditech/x402-solana/x402-v2` and pays with `PAYMENT-SIGNATURE`; your answer then also carries `PAYMENT-RESPONSE` with the settle transaction, the payer and what was charged. Nothing else changes: the lock is checked, settled and receipted the same way, and a lock is accepted once whichever header names it. There is nothing to configure. Budgets, sessions, and providers paid from Budgets only keep their own headers.
+
+A standard client with no RAP scheme still cannot pay you: `rap-escrow` is the only scheme offered. Direct `exact` payments and MPP are separate work.
+
+## Standard exact payments (optional)
+
+A buyer whose agent has only the standard x402 client, with nothing from RAP installed, can pay you too. Switch it on in `provider.json`:
+
+```json
+"payments": { "exact": { "enabled": true } }
+```
+
+Your 402 then offers a second way to pay after RAP escrow: the standard `exact` scheme. It is a plain USDC transfer of a fixed price for the call, worked out as the request's input plus its output limit at your list price. The RAP fee goes to the treasury in the same transaction as a split, at the same rate as on escrow.
+
+How a call goes: the buyer's client signs the transfer, your provider checks it with the reference verifier from `@x402/svm`, signs as fee payer, sends it and waits for it to land, and only then runs the model. If the model fails after the payment landed, the whole amount is sent back. If a payment was sent and not seen to land in time, the call does not run, the provider keeps checking, and it sends the amount back if the payment did land.
+
+What to know before you switch it on:
+
+- **It is not RAP escrow.** Unused tokens are not refunded, and there is no judge and no rating on these calls. The offer, your provider's metadata and the receipt all say so, and the receipt names the payment as `direct`.
+- **You pay the network fee** of each payment (about 0.00001 SOL), so keep SOL in the provider wallet. `maxFailedSettlesPerHour` (default 20) withdraws the offer for the rest of an hour once that many sponsored transactions failed in it.
+- **You bear the fee on a refund.** A refund returns the full amount from your token account; the fee leg already went to the treasury.
+- **USDC chat providers only for now.** Not SOL, not decision or media providers, not serverless hosts.
+- Payments taken are written to `.rap-provider/exact-payments.jsonl` (`payments.exact.file`) before the model runs. A payment taken just before a stop is sent back at the next start. A refund that could not be sent, or a payment never seen to land before a stop, is logged with `alert: true` for you to settle by hand: the kit does not send money on a guess.
+
+## MPP charge payments (optional)
+
+A buyer whose agent speaks the Machine Payments Protocol (MPP), for example with the unmodified `@solana/pay-kit` client, can pay you with the MPP `charge` intent on Solana. Install the two packages the kit uses for it, at exactly these versions, beside the kit, then switch it on in `provider.json`:
+
+```bash
+npm install @solana/pay-kit@0.15.1 mppx@0.22.14
+```
+
+```json
+"payments": { "mppCharge": { "enabled": true } }
+```
+
+Your 402 then also carries `WWW-Authenticate: Payment`, next to the x402 offer, so an x402 client and an MPP client each find their own. The buyer's client answers with `Authorization: Payment`, and a paid answer carries `Payment-Receipt` beside your provider's own signed receipt.
+
+It works like standard `exact` payments, and everything in the list above applies here too: a plain USDC transfer of the same fixed price, the RAP fee as a split to the treasury in the same transaction, your provider as fee payer, the payment taken and confirmed before the model runs, the whole amount sent back if the model then fails, the same journal file (`payments.exact.file`) and the same limits (USDC chat providers only, not serverless hosts). `payments.mppCharge.maxFailedSettlesPerHour` (default 20) is this rail's own limit on sponsored transactions that fail.
+
+What is particular to it:
+
+- **The checks on the buyer's transaction are pay-kit's own**, run inside your provider: only the expected transfers, memos and compute budget instructions, simulated before it is sent. The kit does not write its own.
+- **A payment is good for one request.** The challenge carries a short reference (`externalId`) that the kit issued for this request's body and price. pay-kit requires it as a memo in the transaction, and the kit refuses a credential shown with any other request before anything is sent.
+- **The buyer must hand over the signed transaction** for your provider to send. A payment the buyer already sent itself ("push mode") is refused, as the draft requires when the server pays the network fee.
+- **The start fails with a clear message** if the two packages are missing or at another version. The Solana charge draft can still change, so the kit runs only the versions it was checked against.
+- A request that carries two payments (`Authorization: Payment` with `PAYMENT-SIGNATURE` or a RAP header) is refused before either is read.
+
+`rap-provider doctor` adds lines for a provider that takes standard payments (x402 `exact` or MPP charge): which rails are on, that the wallet's own token account can receive them (a recovery payout account does not), how many sponsored payments the wallet's SOL covers, that the payment record file can be written, and for MPP charge that the two optional packages are installed at the pinned versions.
 
 ## Sessions: several calls, one settle
 
@@ -328,6 +535,8 @@ rap-provider test-page
 
 It serves the page on this machine only, at `http://localhost:5173`, with your provider's address filled in (`--port 5174` for another port; list that origin instead). Connect the wallet, check the provider, open a Budget (one signature; only your provider may draw from it), ask a few things, and watch each answer arrive with its tokens, its cost and "Receipt verified". Close the Budget when you are done: one signature returns what your provider did not reserve, and your provider is paid its share after the dispute window, about an hour.
 
+**A provider that sells speech, images or video** gets a job form in step 4 instead of the chat box. The page reads what you sell from your metadata, starts the job, asks how it is going every few seconds (both free), collects the result (the one charged call), downloads the file, checks its size and SHA-256 against your signed answer, and only then plays or shows it. A file that does not match is not played as verified: the page says so and marks the result "Not verified". To keep a practice Budget small the page offers jobs of up to 20 seconds of speech, 2 images, or your longest video; your slice of the Budget is sized for two of those unless you set `budgets.reserveCalls`. A job belongs to the tab that started it, because the key that signs its calls lives there: keep the tab open until the result arrives.
+
 The page holds no keys of yours. Your wallet signs the open and the close; a fresh spender key signs each call and lives only in that browser tab. If you close the tab with a Budget open, open the page again with the same wallet and it offers to close it. The page refuses a mainnet provider before anything is signed, and it sends every transaction to devnet itself.
 
 ## What the kit does to protect you and your buyers
@@ -340,6 +549,7 @@ The page holds no keys of yours. Your wallet signs the open and the close; a fre
 - **It creates nothing at your cost for a single call by default.** If a buyer closes its account after you accepted the lock, the settle is tried once more with the buyer's associated token account; if that cannot receive either, the settle is held and the answer withheld, unless you opted in to `refundAccountSubsidy`, in which case the settle creates a new account for the buyer as above. A session's settle uses the same daily bound; see above.
 - **A settle counts only under its own signature.** The kit signs the settle and records it (`pending-settles.jsonl` beside the payment memory) before sending it. If sending reports a failure, the kit looks up that signature: landed means the buyer paid and gets the answer; failed or expired means nothing was charged by it, and the kit tries once more while the escrow is still locked. An escrow closed by anything else is never taken as paid: the answer is withheld (`escrow_closed`). If the chain cannot say, the answer is held for ten minutes (`503 settle_pending`): the buyer sends the same signed request again and gets it once the settle is known to have landed. A pending settle whose answer is no longer held is looked up by the sweep: if it landed the log says `paid_answer_lost` with `"alert": true` so you can make it right; if it cannot land the lock is declined so the buyer gets it all back.
 - **Receipts state what the chain shows.** After the settle confirms, the kit reads the transaction back and signs a receipt for what actually moved: your credit plus the treasury's fee as the amount, and the model's token counts separately. If the transaction cannot be read back, or the amounts do not add up, the buyer still gets the answer it paid for, the response says `"confirmed": false`, and no receipt is signed.
+- **A media result goes only to who paid for it.** A job belongs to the Budget that started it, its bill is the length or count the kit measured in the file, and its download links are signed and expire.
 - **Your key signs two things only**: settle (or decline) transactions for escrows payable to you, and receipts. It is read once from the key file and is never logged or sent anywhere.
 - **Run one process per payment memory file.** For several instances at once, such as a serverless host, use the Postgres stores below: every instance then shares one record of what has been paid for and settled.
 

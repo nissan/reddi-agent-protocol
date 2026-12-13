@@ -56,7 +56,8 @@ export declare function sessionSignatureHeaderValue(input: {
     action: SessionAction;
     escrow: string;
     sequence: number;
-    body?: Uint8Array | string;
+    body?: Uint8Array | string; /** In place of `body`, when the signer holds only the body's SHA-256 (64 lowercase hex characters). */
+    bodyHash?: string;
 }, signWithSessionKey: Signer): Promise<string>;
 /**
  * Provider side: checks that a session request is signed by a key the payer
