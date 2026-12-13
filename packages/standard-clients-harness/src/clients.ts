@@ -91,7 +91,7 @@ export const MANUAL_ROWS = [
     id: "pay-cli",
     client: "pay CLI (solana-foundation/pay)",
     pays: "x402 or MPP, chosen by the CLI",
-    needs: "a Mac with Touch ID and the pay CLI installed",
+    needs: "the pay CLI installed (a mainnet payment asks for Touch ID on a Mac; on devnet the CLI signs with a throwaway wallet it makes itself)",
     command: `pay curl -i -X POST <provider>/v1/chat/completions -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":"Say hello."}]}'`,
   },
 ] as const;

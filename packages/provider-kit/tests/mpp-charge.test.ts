@@ -58,7 +58,7 @@ function fakeDesk(over: { settle?: MppSettled | Error; challenge?: "none" } = {}
   return desk;
 }
 
-function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; desk?: ReturnType<typeof fakeDesk> | null; journal?: ExactJournal; upstreamError?: Error } = {}) {
+function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>; desk?: ReturnType<typeof fakeDesk> | null; journal?: ExactJournal; upstreamError?: Error; replies?: string[] } = {}) {
   const chain = options.chain ?? fakeChain(null);
   const desk = options.desk === null ? undefined : options.desk ?? fakeDesk();
   const clock = { now: NOW };
@@ -68,7 +68,7 @@ function setup(options: { chain?: FakeChain; file?: Partial<ProviderConfigFile>;
       upstream.calls += 1;
       desk?.events.push("model");
       if (options.upstreamError) throw options.upstreamError;
-      return { id: "c1", choices: [{ message: { role: "assistant", content: "hello" } }], usage: { prompt_tokens: 120, completion_tokens: 33 } };
+      return { id: "c1", choices: [{ message: { role: "assistant", content: options.replies?.shift() ?? "hello" } }], usage: { prompt_tokens: 120, completion_tokens: 33 } };
     },
   };
   const journal = options.journal ?? new MemoryExactJournal();
@@ -532,4 +532,35 @@ test("the pay-kit desk: the versions it loads are the ones the package names", a
   assert.equal(parsed.devDependencies["@solana/pay-kit"], MPP_PAY_KIT_VERSION);
   assert.equal(parsed.devDependencies.mppx, MPP_MPPX_VERSION);
   assert.deepEqual(parsed.peerDependenciesMeta, { "@solana/pay-kit": { optional: true }, mppx: { optional: true } });
+});
+
+// A decision provider (#1420) with MPP charge switched on: one decision at its fixed price.
+const DECIDER = { decision: { answers: ["spam", "not_spam"] }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true }, payments: { mppCharge: { enabled: true } } } as Partial<ProviderConfigFile>;
+const ASK = JSON.stringify({ input: "WIN A FREE CRUISE, click now" });
+
+test("RAP-MPPCHARGE-S1: a decision provider challenges for one decision and answers a paid one in the declared shape", async () => {
+  const { call } = setup({ file: DECIDER, replies: ["spam"] });
+  const unpaid = await call({}, ASK);
+  assert.equal(unpaid.status, 402);
+  // No lock is offered: the old RAP header is absent and PAYMENT-REQUIRED lists no scheme.
+  assert.equal(unpaid.headers.get("x402-request"), null);
+  const challenge = parseChallenge(unpaid.headers.get("www-authenticate"));
+  assert.equal(challenge.decoded.amount, "200");
+  assert.match(challenge.description, /one decision/);
+  const response = await pay(call, challenge, ASK);
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as { reddi: { decision: { answer: string }; payment: Record<string, unknown> } };
+  assert.equal(body.reddi.decision.answer, "spam");
+  assert.equal(body.reddi.payment.rail, "mpp-charge");
+  assert.equal(body.reddi.payment.charged, "0.0002");
+});
+
+test("RAP-MPPCHARGE-S3: a paid decision whose answer is not a declared one is sent back in full", async () => {
+  const { call, chain } = setup({ file: DECIDER, replies: ["maybe", "perhaps"] });
+  const response = await pay(call, await challengeFor(call, ASK), ASK);
+  assert.equal(response.status, 502);
+  const body = await refusal(response);
+  assert.equal(body.code, "decision_invalid");
+  assert.equal(body.charged, false);
+  assert.equal(chain.sent.length, 1);
 });

@@ -74,14 +74,14 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
   const perUnit = unit?.unit && unit.tokensPerUnit && price?.outputPerMillion
     ? pricePerUnit(price.outputPerMillion, unit.tokensPerUnit)
     : undefined
-  // A decision provider sells one answer at one price, from Budgets only.
+  // A decision provider sells one answer at one price: from Budgets, and by any standard payment it states.
   const decision = unit?.unit === "decision" && perUnit !== undefined
   const perThousand = decision ? timesThousand(perUnit) : undefined
   const answers = decision ? allowedAnswers(data.adl.harness?.evalGates) : undefined
   const latency = decision ? data.adl.model?.cost?.latencyBudget : undefined
   const judges = intent?.budget?.acceptedJudges
   // Direct payments the provider also takes. Shown apart from the escrow settlement, never as part of it.
-  const standard = decision ? [] : standardPaymentLabels(data.adl.extensions?.identity?.standardPayments)
+  const standard = standardPaymentLabels(data.adl.extensions?.identity?.standardPayments)
   const launchEnds = fee?.launchRate?.endsAt ? new Date(fee.launchRate.endsAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : ""
 
   return (
@@ -146,7 +146,7 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
         ) : null}
         <div>
           <dt className="text-xs uppercase tracking-wider text-gray-500">Settlement</dt>
-          <dd className="mt-1 text-white">{decision ? "From a Budget only: one price for each valid answer, nothing for an answer that does not fit" : intent?.settlement === "metered-escrow" ? "RAP escrow, metered: pay for the tokens used" : intent?.settlement === "escrow" ? "RAP escrow" : intent?.settlement ?? ""}</dd>
+          <dd className="mt-1 text-white">{decision ? `${standard.length > 0 ? "From a Budget" : "From a Budget only"}: one price for each valid answer, nothing for an answer that does not fit` : intent?.settlement === "metered-escrow" ? "RAP escrow, metered: pay for the tokens used" : intent?.settlement === "escrow" ? "RAP escrow" : intent?.settlement ?? ""}</dd>
         </div>
         {judges ? (
           <div data-testid="agent-adl-budgets">
@@ -160,7 +160,7 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
         {standard.length > 0 ? (
           <div data-testid="agent-adl-standard-payments">
             <dt className="text-xs uppercase tracking-wider text-gray-500">Standard payments</dt>
-            <dd className="mt-1 text-white">{standardPaymentSummary(standard)}</dd>
+            <dd className="mt-1 text-white">{standardPaymentSummary(standard, { decision })}</dd>
           </div>
         ) : null}
         <div>

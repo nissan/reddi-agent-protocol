@@ -322,7 +322,7 @@ export function providerMetadata(config: ProviderConfig): Record<string, unknown
     model: config.model,
     acceptingPayments: !config.paused,
     pricing: {
-      // A SOL provider and a decision provider are paid only from Budgets.
+      // A SOL provider and a decision provider take no RAP escrow lock: Budgets, plus any standard payments named under `payments`.
       settlement: sol || config.decision ? "budget" : "metered-escrow",
       currency: terms.price.currency,
       mint: sol ? null : terms.mint.toBase58(),
@@ -333,7 +333,7 @@ export function providerMetadata(config: ProviderConfig): Record<string, unknown
       ...(config.outputUnit ? { outputUnit: config.outputUnit } : {}),
     },
     // Standard payments this provider switched on beside RAP escrow, and what they do not carry. Absent: none.
-    ...((config.exact.enabled || config.mppCharge.enabled || config.upto.enabled) && !sol && !config.decision && !config.media
+    ...((config.exact.enabled || config.mppCharge.enabled || config.upto.enabled) && !sol && !config.media
       ? {
           payments: {
             ...(config.exact.enabled ? { exact: { scheme: "exact", rail: "x402-exact", refundOfUnusedTokens: false, judge: false, rating: false } } : {}),
@@ -392,12 +392,13 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     return { ...offer, estimate, estimatedCost: quote.estimatedCost, suggestedMaxCharge: quote.maxCharge, suggestedMaxChargeBaseUnits: suggested.toString(), estimatedFee: quote.estimatedFee, minimumLockBaseUnits: minimum.toString(), webSearch: { maxSearches: webSearch!.maxUses, inputTokensPerSearch: webSearch!.inputTokensPerSearch, outputTokensPerSearch: webSearch!.outputTokensPerSearch } };
   };
   if (solProvider && deps.sessions) throw new Error("a SOL provider is paid from Budgets only: build the handler without a session ledger");
-  // Decision mode: one price an answer, paid from Budgets only, like SOL.
+  // Decision mode: one price an answer. No lock, like SOL: Budgets, plus the standard payments it switched on.
   const decision = config.decision;
   if (decision && deps.sessions) throw new Error("a decision provider is paid from Budgets only: build the handler without a session ledger");
   if (decision?.systemOne && !deps.upstream.decide) throw new Error("a System One decision provider needs an upstream that can decide: use createSystemOneUpstream");
   const budgetOnly = solProvider || decision !== undefined;
-  const budgetOnlyWhy = decision ? "sells decisions and is paid from Budgets only" : "is paid in SOL from Budgets only";
+  // A decision provider may also have switched standard payments on; then "Budgets only" would be wrong.
+  const budgetOnlyWhy = decision ? (config.exact.enabled || config.mppCharge.enabled || config.upto.enabled ? "sells decisions" : "sells decisions and is paid from Budgets only") : "is paid in SOL from Budgets only";
   const budgetOnlyHow = decision ? `a Budget in ${config.terms.price.currency}` : "a Budget locked in SOL";
   // Same rule as parseProviderConfig, for callers that build the handler themselves.
   if (deps.sessions && config.network === "solana-mainnet-beta") throw new Error("sessions are not offered on mainnet yet: build the handler without a session ledger");
@@ -693,6 +694,23 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     }
   };
   /**
+   * The model's part of a call paid on a standard rail: one decision from a
+   * decision provider, a chat answer otherwise. Throws what `decide` and
+   * `callModel` throw; both give the model slot back.
+   */
+  const askPaid = async (call: { upstreamMessages: UpstreamMessage[]; temperature: number | undefined; requestedMax: number | undefined }): Promise<{ upstream: Record<string, unknown>; usage: TokenCounts; decided?: Awaited<ReturnType<typeof decide>> }> => {
+    if (decision) {
+      const decided = await decide(call.upstreamMessages);
+      // A decision is one price: a fixed count of output tokens, input free, whatever the model used.
+      return { upstream: decided.upstream, usage: { inputTokens: 0, outputTokens: DECISION_TOKENS_PER_UNIT }, decided };
+    }
+    const upstream = await callModel({ model: config.upstream.model, messages: call.upstreamMessages, ...(call.temperature === undefined ? {} : { temperature: call.temperature }), max_tokens: outputLimit(terms, call.requestedMax) });
+    return { upstream, usage: usageFrom(upstream, estimateInputTokens(call.upstreamMessages)) };
+  };
+  /** What a decision call's answer says about the decision, the same on every way to pay. */
+  const decisionNote = (decided: Awaited<ReturnType<typeof decide>> | undefined): Record<string, unknown> =>
+    decided ? { decision: { answer: decided.answer, unit: "decision", decisions: 1, attempts: decided.attempts, latencyMs: decided.ms, ...(decided.detail ?? {}), ...(decision?.systemOne?.threshold !== undefined ? { threshold: decision.systemOne.threshold } : {}) } } : {};
+  /**
    * One tiny unpaid request that loads the model, for `upstream.warmUp`.
    * Skipped while a call runs or the GPU is busy; holds a slot while it runs,
    * so a buyer arriving during a cold load hears "busy" rather than waiting.
@@ -716,8 +734,8 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
   };
   const busy = (v: Exclude<CapacityCheck, { ok: true }>, message: string, extra: Record<string, unknown> = {}) =>
     refuse(503, "provider_busy", `${BUSY_MESSAGES[v.reason]} ${message}`, { charged: false, busy: { reason: v.reason, retryAfterSeconds: v.retryAfterSeconds }, ...extra }, { "retry-after": String(v.retryAfterSeconds) });
-  // Standard x402 `exact` payments (#1429). Offered only by a chat provider paid in a token that switched them on and was given a settler.
-  const exactDesk = config.exact.enabled && !budgetOnly && !config.media ? deps.exact : undefined;
+  // Standard x402 `exact` payments (#1429). Offered only by a chat or decision provider paid in a token that switched them on and was given a settler.
+  const exactDesk = config.exact.enabled && !solProvider && !config.media ? deps.exact : undefined;
   const exactMemos = new ExactMemos();
   const exactBrake = new ExactFailureBrake(config.exact.maxFailedSettlesPerHour);
   const exactJournal: ExactJournal = deps.exactJournal ?? new MemoryExactJournal();
@@ -748,7 +766,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     };
   };
   // MPP `charge` payments (#1431). The same price, fee, journal and refund as `exact`; its own memos, so an offer on one rail pays only on that rail.
-  const mppDesk = config.mppCharge.enabled && !budgetOnly && !config.media ? deps.mppCharge : undefined;
+  const mppDesk = config.mppCharge.enabled && !solProvider && !config.media ? deps.mppCharge : undefined;
   const mppMemos = new ExactMemos();
   const mppBrake = new ExactFailureBrake(config.mppCharge.maxFailedSettlesPerHour);
   const mppTerms = (messages: readonly UpstreamMessage[], requestedMax?: number): ExactTerms | undefined => {
@@ -770,7 +788,9 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     memo,
     tokenProgram: terms.tokenProgram.toBase58(),
     // What the buyer's client shows: a direct payment, not RAP escrow.
-    description: `${config.name}: one call at a fixed price, paid directly (not RAP escrow: no refund of unused tokens, no judge, no rating)`,
+    description: decision
+      ? `${config.name}: one decision at a fixed price, paid directly (not RAP escrow: no judge, no rating; sent back if the answer is not a declared one)`
+      : `${config.name}: one call at a fixed price, paid directly (not RAP escrow: no refund of unused tokens, no judge, no rating)`,
   });
   /** The `WWW-Authenticate: Payment` value for this request, or undefined when MPP charge is off or cannot be offered now. */
   const mppOffer = async (bodyHash: string, messages: readonly UpstreamMessage[], requestedMax?: number): Promise<string | undefined> => {
@@ -779,7 +799,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     return mppDesk.challenge(mppQuote(mt, mppMemos.issue(bodyHash, mt, nowMs()))).catch((): undefined => undefined);
   };
   // Standard x402 `upto` payments (#1479): a channel for the most the call can cost, claimed for what it used.
-  const uptoDesk = config.upto.enabled && !budgetOnly && !config.media ? deps.upto : undefined;
+  const uptoDesk = config.upto.enabled && !solProvider && !config.media ? deps.upto : undefined;
   const uptoBrake = new ExactFailureBrake(config.upto.maxFailedSettlesPerHour);
   const uptoBook = uptoDesk
     ? new UptoBook({
@@ -1630,23 +1650,17 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     const upstreamMessages = config.systemPrompt ? [{ role: "system", content: config.systemPrompt }, ...messages.filter((m) => m.role !== "system")] : messages;
     const header = readMeteredPaymentHeader(request.headers);
     const budgetCall = budgetDesk !== undefined && request.headers.has(BUDGET_PAYMENT_HEADER);
-    if (budgetOnly && !budgetCall) {
-      // A SOL provider and a decision provider are paid only from a Budget: they offer no lock and take none.
-      if (!budgetDesk) return refuse(503, "budgets_off", `This provider ${budgetOnlyWhy}, and it is not taking Budgets now. Nothing was accepted.`, { charged: false });
-      const budgetOffer = { budget: budgetDesk.offer(lockMinimum(upstreamMessages, requestedMax)), ...(decision ? { decision: decisionMetadata(decision, pricePerDecision(config), config.terms.price.currency, config.capacity.requestsPerMinute) } : {}) };
-      if (header !== undefined || request.headers.has("x402-payment") || request.headers.has("x-payment")) return refuse(402, "budget_required", `This provider ${budgetOnlyWhy} and takes no lock. Nothing was accepted or locked; pay the call from ${budgetOnlyHow}.`, { charged: false, ...budgetOffer });
-      const free = await capacity.check(nowMs());
-      if (!free.ok) return busy(free, `Nothing was asked of you; try again in ${free.retryAfterSeconds} seconds.`);
-      return refuse(402, "payment_required", `This provider ${budgetOnlyWhy}. Reserve a slice of ${budgetOnlyHow}, then repeat the request with the budget in x402-budget.`, budgetOffer);
-    }
-    // Made only for a call a lock can pay: a SOL provider never gets here without a Budget.
+    // A provider paid from Budgets only can still take standard payments it switched on (a decision provider).
+    const standardRails = exactDesk !== undefined || mppDesk !== undefined || uptoDesk !== undefined;
+    // Made only for a call a lock can pay: a provider paid from Budgets only never asks for it.
     let lockOffer: ReturnType<typeof meteredOffer> | undefined;
     const offer = () => (lockOffer ??= withSearchInput(meteredOffer(terms, upstreamMessages, requestedMax, config.network), upstreamMessages, requestedMax));
     // The same offer as an x402 version 2 `PAYMENT-REQUIRED`. It names the hash of this request, which a version 2 buyer signs.
-    x402.required = (error?: string) => encodePaymentRequired({
+    if (!budgetOnly || standardRails) x402.required = (error?: string) => encodePaymentRequired({
       resource: { url: `${config.publicUrl}/v1/chat/completions`, description: config.name, mimeType: "application/json" },
       accepts: [
-        rapEscrowRequirements({ offer: offer(), network: signingCaip2, requestHash: sha256Hex(requestText), lockMemoDelegation: readTransaction !== undefined }),
+        // RAP escrow first, from a provider a lock can pay.
+        ...(budgetOnly ? [] : [rapEscrowRequirements({ offer: offer(), network: signingCaip2, requestHash: sha256Hex(requestText), lockMemoDelegation: readTransaction !== undefined })]),
         // After RAP escrow, and only from a provider that switched it on: the standard `exact` scheme, for this request at a fixed price.
         ...exactOffer(sha256Hex(requestText), upstreamMessages, requestedMax),
         // Then the standard `upto` scheme, when switched on: a ceiling for this request, charged for what the answer uses.
@@ -1654,18 +1668,35 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       ],
       ...(error ? { error } : {}),
     });
-    const offerHeaders = (error?: string, mppChallenge?: string): Record<string, string> => ({ "x402-request": JSON.stringify(offer()), [PAYMENT_REQUIRED_HEADER]: x402.required!(error), ...(mppChallenge ? { "www-authenticate": mppChallenge } : {}), "cache-control": "no-store" });
-    if (x402.mpp !== undefined) {
+    const offerHeaders = (error?: string, mppChallenge?: string): Record<string, string> => ({ ...(budgetOnly ? {} : { "x402-request": JSON.stringify(offer()) }), [PAYMENT_REQUIRED_HEADER]: x402.required!(error), ...(mppChallenge ? { "www-authenticate": mppChallenge } : {}), "cache-control": "no-store" });
+    if ((!budgetOnly || standardRails) && x402.mpp !== undefined) {
       if (header !== undefined || budgetCall) return refuse(400, "invalid_request", "Pay a call one way. Nothing was accepted.", { charged: false });
       return mppPaidCall({ value: x402.mpp, requestText, upstreamMessages, temperature, requestedMax, offerHeaders });
     }
-    if (x402.exact !== undefined) {
+    if ((!budgetOnly || standardRails) && x402.exact !== undefined) {
       if (header !== undefined || budgetCall) return refuse(400, "invalid_request", "Pay a call one way. Nothing was accepted.", { charged: false });
       return exactPaidCall({ value: x402.exact, requestText, upstreamMessages, temperature, requestedMax, offerHeaders });
     }
-    if (x402.upto !== undefined) {
+    if ((!budgetOnly || standardRails) && x402.upto !== undefined) {
       if (header !== undefined || budgetCall) return refuse(400, "invalid_request", "Pay a call one way. Nothing was accepted.", { charged: false });
       return uptoPaidCall({ value: x402.upto, requestText, upstreamMessages, temperature, requestedMax, offerHeaders });
+    }
+    if (budgetOnly && !budgetCall) {
+      // A SOL provider and a decision provider offer no lock and take none: a Budget, or a standard payment the provider switched on.
+      const standardHeaders = async (error?: string): Promise<Record<string, string>> => (standardRails ? offerHeaders(error, await mppOffer(sha256Hex(requestText), upstreamMessages, requestedMax)) : {});
+      const orStandard = standardRails ? " This provider also takes the standard payments named in PAYMENT-REQUIRED and WWW-Authenticate." : "";
+      if (!budgetDesk) {
+        // No Budgets just now. A provider with standard payments on still quotes those.
+        if (!standardRails) return refuse(503, "budgets_off", `This provider ${budgetOnlyWhy}, and it is not taking Budgets now. Nothing was accepted.`, { charged: false });
+        const idle = await capacity.check(nowMs());
+        if (!idle.ok) return busy(idle, `Nothing was asked of you; try again in ${idle.retryAfterSeconds} seconds.`);
+        return refuse(402, "payment_required", `This provider ${budgetOnlyWhy}. It is not taking Budgets now; pay with a standard payment named in PAYMENT-REQUIRED or WWW-Authenticate.`, { charged: false, ...(decision ? { decision: decisionMetadata(decision, pricePerDecision(config), config.terms.price.currency, config.capacity.requestsPerMinute) } : {}) }, await standardHeaders());
+      }
+      const budgetOffer = { budget: budgetDesk.offer(lockMinimum(upstreamMessages, requestedMax)), ...(decision ? { decision: decisionMetadata(decision, pricePerDecision(config), config.terms.price.currency, config.capacity.requestsPerMinute) } : {}) };
+      if (header !== undefined || request.headers.has("x402-payment") || request.headers.has("x-payment")) return refuse(402, "budget_required", `This provider ${budgetOnlyWhy} and takes no lock. Nothing was accepted or locked; pay the call from ${budgetOnlyHow}.${orStandard}`, { charged: false, ...budgetOffer }, await standardHeaders("budget_required"));
+      const free = await capacity.check(nowMs());
+      if (!free.ok) return busy(free, `Nothing was asked of you; try again in ${free.retryAfterSeconds} seconds.`);
+      return refuse(402, "payment_required", `This provider ${budgetOnlyWhy}. Reserve a slice of ${budgetOnlyHow}, then repeat the request with the budget in x402-budget.${orStandard}`, budgetOffer, await standardHeaders());
     }
     if (header === undefined && !budgetCall && x402.refusal) {
       return refuse(402, x402.refusal.code, x402.refusal.message, { metered: offer(), charged: false }, offerHeaders(x402.refusal.code, await mppOffer(sha256Hex(requestText), upstreamMessages, requestedMax)));
@@ -2023,11 +2054,16 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
         return refuse(status, code, `${message} Nothing was charged. The channel could not be closed just now: this provider keeps trying, and your whole deposit comes back when it closes. After ${UPTO_WITHDRAW_DELAY_SECONDS / 60} minutes you can also take it back yourself.`, { charged: false, openTransaction: opened.transaction, channel: record.channel });
       };
 
-      const outputTokens = outputLimit(terms, call.requestedMax);
-      let upstream: Record<string, unknown>;
+      let asked: Awaited<ReturnType<typeof askPaid>>;
       try {
-        upstream = await callModel({ model: config.upstream.model, messages: call.upstreamMessages, ...(call.temperature === undefined ? {} : { temperature: call.temperature }), max_tokens: outputTokens });
+        asked = await askPaid(call);
       } catch (error) {
+        if (error instanceof DecisionInvalidError) {
+          // Nothing is claimed for an answer that cannot be sold. Opening and closing the channel cost this provider network fees, so it counts against the rail's hourly limit.
+          uptoBrake.note(nowMs());
+          log({ event: "decision_invalid", requestId, rail: UPTO_RAIL });
+          return giveBack(502, "decision_invalid", `The model's answer was not one of this provider's declared answers${decision?.systemOne ? "" : ", twice"}.`);
+        }
         await noteUpstreamFailure(error);
         if (error instanceof UpstreamRefusal) {
           log({ event: "request_refused", requestId, code: error.code, rail: UPTO_RAIL });
@@ -2037,7 +2073,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
         return giveBack(502, "model_unavailable", "The model did not answer.");
       }
 
-      const usage = usageFrom(upstream, estimateInputTokens(call.upstreamMessages));
+      const { upstream, usage } = asked;
       const cost = tokenCostBaseUnits(terms.price, usage);
       // Never more than the buyer deposited, whatever the model reports.
       const charged = cost > ut.ceiling ? ut.ceiling : cost;
@@ -2052,6 +2088,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
         requestId,
         provider: config.wallet,
         model: config.model,
+        ...decisionNote(asked.decided),
         // A standard payment, not RAP escrow. `settled: false`: the answer is yours and the claim is still being sent; until it lands nothing has left the channel.
         payment: { rail: UPTO_RAIL, settlement: "direct", settled: claimed.ok, currency, ceiling: baseUnitsToDecimal(ut.ceiling, decimals), ...amounts, ...(claimed.ok ? { transaction: claimed.transaction } : {}), openTransaction: opened.transaction, channel: record.channel, payer: record.payer, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, refundOfUnusedTokens: true },
       };
@@ -2170,11 +2207,16 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
         : refuse(status, code, `${message} Your payment could not be sent back just now; this provider owes you the full amount and has signed that below.`, { charged: true, paymentTransaction: settled.transaction, ...(refund.debt ? { debt: refund.debt } : {}) });
     };
 
-    const outputTokens = outputLimit(terms, input.call.requestedMax);
-    let upstream: Record<string, unknown>;
+    let asked: Awaited<ReturnType<typeof askPaid>>;
     try {
-      upstream = await callModel({ model: config.upstream.model, messages: input.call.upstreamMessages, ...(input.call.temperature === undefined ? {} : { temperature: input.call.temperature }), max_tokens: outputTokens });
+      asked = await askPaid(input.call);
     } catch (error) {
+      if (error instanceof DecisionInvalidError) {
+        // Paid, and the answer cannot be sold: the money goes back. The refund costs this provider the network fee and the RAP fee leg, so it counts against the rail's hourly limit.
+        input.brake.note(nowMs());
+        log({ event: "decision_invalid", requestId, rail });
+        return failed(502, "decision_invalid", `The model's answer was not one of this provider's declared answers${decision?.systemOne ? "" : ", twice"}.`);
+      }
       await noteUpstreamFailure(error);
       if (error instanceof UpstreamRefusal) {
         log({ event: "request_refused", requestId, code: error.code, rail });
@@ -2184,13 +2226,14 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       return failed(502, "model_unavailable", "The model did not answer.");
     }
 
-    const usage = usageFrom(upstream, estimateInputTokens(input.call.upstreamMessages));
+    const { upstream, usage } = asked;
     const currency = terms.price.currency;
     const amounts = { charged: baseUnitsToDecimal(input.xt.amount, decimals), fee: baseUnitsToDecimal(input.xt.fee, decimals), provider: baseUnitsToDecimal(input.xt.amount - input.xt.fee, decimals) };
     const reddi = {
       requestId,
       provider: config.wallet,
       model: config.model,
+      ...decisionNote(asked.decided),
       // A standard payment, not RAP escrow: a fixed price, whatever the answer used.
       payment: { rail, settlement: "direct", currency, ...amounts, transaction: settled.transaction, payer: settled.payer, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, refundOfUnusedTokens: false },
     };

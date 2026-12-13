@@ -44,11 +44,12 @@ export function tokenTerms(terms: ProviderTerms): MeteredTerms {
 }
 
 /** The provider's price in words, for the CLI: per decision for a decision provider, per million tokens otherwise. */
-export function priceSummary(config: Pick<ProviderConfig, "terms" | "decision">): string {
+export function priceSummary(config: Pick<ProviderConfig, "terms" | "decision"> & Partial<Pick<ProviderConfig, "exact" | "mppCharge" | "upto">>): string {
   const { price } = config.terms;
   if (!config.decision) return `${price.inputPerMillion} in / ${price.outputPerMillion} out ${price.currency} per million tokens`;
   const one = tokenCostBaseUnits(price, { inputTokens: 0, outputTokens: DECISION_TOKENS_PER_UNIT });
-  return `${baseUnitsToDecimal(one, directPaymentCurrency(price.currency)!.decimals)} ${price.currency} a decision, from Budgets only`;
+  const standard = config.exact?.enabled || config.mppCharge?.enabled || config.upto?.enabled;
+  return `${baseUnitsToDecimal(one, directPaymentCurrency(price.currency)!.decimals)} ${price.currency} a decision, ${standard ? "from Budgets and the standard payments switched on" : "from Budgets only"}`;
 }
 
 /** The V1 escrow and registry program. The same id on devnet and mainnet. */
@@ -653,7 +654,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
     if (!perMillion || (perDecision.split(".")[1] ?? "").length > decimals || !/[1-9]/.test(perDecision)) errors.push(`price.perDecision: a decision provider needs the price of one answer, a positive decimal with at most ${decimals} decimal places (for example "0.0002")`);
     else price = { inputPerMillion: "0", outputPerMillion: perMillion, maxOutputTokens: DECISION_TOKENS_PER_UNIT };
     for (const key of ["inputPerMillion", "outputPerMillion", "maxOutputTokens", "outputUnit"]) if (priceRaw[key] !== undefined) errors.push(`price.${key}: a decision provider is priced by price.perDecision alone`);
-    if (!isRecord(file.budgets) || file.budgets.enabled !== true) errors.push("budgets.enabled: a decision provider is paid from Budgets only; turn budgets on");
+    if (!isRecord(file.budgets) || file.budgets.enabled !== true) errors.push("budgets.enabled: a decision provider takes no lock and is paid from Budgets first; turn budgets on");
     if (sessionsEnabled) errors.push("sessions.enabled: a decision provider is paid from Budgets only; leave sessions off");
     if (webSearch) errors.push("upstream.webSearch: a decision provider does not search the web");
   } else if (priceRaw.perDecision !== undefined) errors.push("price.perDecision: needs a decision block saying which answers the provider gives");
@@ -733,10 +734,9 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const maxFailedSettlesPerHour = exactRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(exactRaw.maxFailedSettlesPerHour);
   if (!Number.isSafeInteger(maxFailedSettlesPerHour) || maxFailedSettlesPerHour < 1 || maxFailedSettlesPerHour > 1_000) errors.push("payments.exact.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
   if (exactEnabled) {
-    // A plain transfer in USDC for a chat call. The other kinds of provider are paid in ways this rail does not carry yet.
+    // A plain transfer in USDC for a chat call or one decision. A media provider is paid in ways this rail does not carry yet.
     if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.exact.enabled: standard exact payments are in USDC only for now");
     if (file.media !== undefined) errors.push("payments.exact.enabled: a media provider does not take standard exact payments yet");
-    if (file.decision !== undefined) errors.push("payments.exact.enabled: a decision provider does not take standard exact payments yet");
   }
   const mppRaw = paymentsRaw?.mppCharge === undefined ? {} : isRecord(paymentsRaw.mppCharge) ? paymentsRaw.mppCharge : undefined;
   if (!mppRaw) errors.push("payments.mppCharge: must be an object");
@@ -745,10 +745,9 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const mppMaxFailedSettlesPerHour = mppRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(mppRaw.maxFailedSettlesPerHour);
   if (!Number.isSafeInteger(mppMaxFailedSettlesPerHour) || mppMaxFailedSettlesPerHour < 1 || mppMaxFailedSettlesPerHour > 1_000) errors.push("payments.mppCharge.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
   if (mppEnabled) {
-    // The same bounds as `exact`: a plain transfer in USDC for a chat call.
+    // The same bounds as `exact`: a plain transfer in USDC for a chat call or one decision.
     if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.mppCharge.enabled: MPP charge payments are in USDC only for now");
     if (file.media !== undefined) errors.push("payments.mppCharge.enabled: a media provider does not take MPP charge payments yet");
-    if (file.decision !== undefined) errors.push("payments.mppCharge.enabled: a decision provider does not take MPP charge payments yet");
   }
   const uptoRaw = paymentsRaw?.upto === undefined ? {} : isRecord(paymentsRaw.upto) ? paymentsRaw.upto : undefined;
   if (!uptoRaw) errors.push("payments.upto: must be an object");
@@ -759,10 +758,9 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const uptoMaxOpenChannels = uptoRaw?.maxOpenChannels === undefined ? 50 : Number(uptoRaw.maxOpenChannels);
   if (!Number.isSafeInteger(uptoMaxOpenChannels) || uptoMaxOpenChannels < 1 || uptoMaxOpenChannels > 10_000) errors.push("payments.upto.maxOpenChannels: must be a whole number from 1 to 10000");
   if (uptoEnabled) {
-    // A channel in USDC for a chat call. The other kinds of provider are paid in ways this rail does not carry yet.
+    // A channel in USDC for a chat call or one decision. A media provider is paid in ways this rail does not carry yet.
     if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.upto.enabled: standard upto payments are in USDC only for now");
     if (file.media !== undefined) errors.push("payments.upto.enabled: a media provider does not take standard upto payments yet");
-    if (file.decision !== undefined) errors.push("payments.upto.enabled: a decision provider does not take standard upto payments yet");
   }
   const corsRaw = file.cors === undefined ? {} : isRecord(file.cors) ? file.cors : undefined;
   if (!corsRaw) errors.push("cors: must be an object");

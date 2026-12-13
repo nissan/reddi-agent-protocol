@@ -25,4 +25,9 @@ describe("standard payment labels on a listing", () => {
     expect(standardPaymentSummary(standardPaymentLabels([upto]))).toMatch(/Also takes x402 upto\. .*no judge and no rating\. You deposit the maximum for a call and get back what it did not use\.$/)
     expect(standardPaymentSummary(standardPaymentLabels([exact, upto, mpp]))).toMatch(/Also takes x402 exact, x402 upto and MPP charge\. .*On x402 upto you get back what a call did not use; on the rest you pay the fixed maximum\.$/)
   })
+  it("words a decision provider's standard payments by the decision, not by tokens", () => {
+    const exact = { rail: "x402-exact", protocol: "x402", scheme: "exact", refundOfUnusedTokens: false, judge: false, rating: false }
+    expect(standardPaymentSummary(standardPaymentLabels([exact]), { decision: true })).toBe("Also takes x402 exact. These are direct payments, not RAP escrow: no judge and no rating. You pay the price of one decision; it comes back if the answer does not fit.")
+    expect(standardPaymentSummary([], { decision: true })).toBe("")
+  })
 })

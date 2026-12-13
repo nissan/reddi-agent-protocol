@@ -105,6 +105,13 @@ test("a provider that takes standard payments says which in its ADL, beside the 
   // Off: the document says nothing.
   const none = providerTermsFromAdl(providerAdl(config()));
   assert.ok(none.ok && none.terms.standardPayments === undefined);
+  // A decision provider states the rails it switched on too; a media provider takes none.
+  const decider = config({ decision: { answers: ["spam", "not_spam"] }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true }, payments: { exact: { enabled: true } } } as Parameters<typeof config>[0]);
+  const decided = providerAdlText(decider);
+  assert.equal(decided.report.status, "pass", JSON.stringify(decided.report));
+  const readDecider = providerTermsFromAdl(providerAdl(decider));
+  assert.ok(readDecider.ok, JSON.stringify(readDecider));
+  assert.deepEqual(readDecider.terms.standardPayments?.map((p) => p.rail), ["x402-exact"]);
 });
 
 test("a provider with Budgets off, or no unit, says nothing about them", () => {

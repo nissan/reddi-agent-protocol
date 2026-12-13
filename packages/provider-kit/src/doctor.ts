@@ -346,7 +346,7 @@ function directPaymentChecks(
   if (rails.length === 0) return [];
   const checks: DoctorCheck[] = [];
   const setting = config.exact.enabled && config.mppCharge.enabled ? "payments.exact and payments.mppCharge" : config.exact.enabled ? "payments.exact" : "payments.mppCharge";
-  checks.push({ name: "Standard payments", status: "pass", detail: `on for ${rails.join(" and ")}: a buyer pays the fixed maximum for a call by plain transfer. These calls have no refund of unused tokens, no judge and no rating; RAP escrow and Budgets keep those` });
+  checks.push({ name: "Standard payments", status: "pass", detail: `on for ${rails.join(" and ")}: ${config.decision ? "a buyer pays the price of one decision by plain transfer, sent back if the answer is not a declared one. These calls have no judge and no rating; Budgets keep those" : "a buyer pays the fixed maximum for a call by plain transfer. These calls have no refund of unused tokens, no judge and no rating; RAP escrow and Budgets keep those"}` });
 
   if (seen.usualAccount !== undefined && seen.usualAccount !== "ready") {
     checks.push({ name: "Standard payment account", status: "fail", detail: `standard payments land only in this wallet's own ${config.terms.price.currency} token account, which is not usable (${seen.usualAccount}); a recovery payout account does not receive them`, fix: `Fix the token account above, or turn ${setting} off until it is fixed.` });

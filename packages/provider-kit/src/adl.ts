@@ -55,11 +55,11 @@ export function providerAdl(config: ProviderConfig): AdlDocument {
 
 /**
  * The standard payments this provider switched on beside RAP escrow, as its
- * ADL states them. None for a provider paid in SOL or from Budgets only: the
- * handler offers these rails to USDC chat calls alone.
+ * ADL states them. None for a provider paid in SOL or selling media: the
+ * handler offers these rails to USDC chat and decision calls alone.
  */
 export function standardPaymentRails(config: ProviderConfig): AdlStandardPaymentRail[] {
-  if (config.terms.price.currency === "SOL" || config.decision || config.media) return [];
+  if (config.terms.price.currency === "SOL" || config.media) return [];
   return [...(config.exact.enabled ? (["x402-exact"] as const) : []), ...(config.upto.enabled ? (["x402-upto"] as const) : []), ...(config.mppCharge.enabled ? (["mpp-charge"] as const) : [])];
 }
 
