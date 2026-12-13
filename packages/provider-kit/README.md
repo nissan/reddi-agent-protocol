@@ -431,6 +431,8 @@ What is particular to it:
 - **The start fails with a clear message** if the two packages are missing or at another version. The Solana charge draft can still change, so the kit runs only the versions it was checked against.
 - A request that carries two payments (`Authorization: Payment` with `PAYMENT-SIGNATURE` or a RAP header) is refused before either is read.
 
+`rap-provider doctor` adds lines for a provider that takes standard payments (x402 `exact` or MPP charge): which rails are on, that the wallet's own token account can receive them (a recovery payout account does not), how many sponsored payments the wallet's SOL covers, that the payment record file can be written, and for MPP charge that the two optional packages are installed at the pinned versions.
+
 ## Sessions: several calls, one settle
 
 An agent that makes many small calls to you can lock one escrow and use it for all of them, so it pays one lock and you send one settle. The buyer sends the same `x402-payment` header on every call, plus `x402-session-sequence: 1`, `2`, `3` and so on.

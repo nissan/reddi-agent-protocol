@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { SOLANA_GENESIS_HASHES } from "@redditech/x402-solana";
 import { runCli } from "../src/cli.js";
@@ -77,6 +77,50 @@ test("a frozen or missing treasury account fails, a frozen payout account fails 
 
   const paused = await run(fakeChain(null), { pausedCurrencies: ["USDC"] });
   assert.deepEqual([statusOf(paused, "Payments"), paused.ok], ["warn", true]);
+});
+
+test("standard payments: nothing is added while they are off, and each thing they need has its own line when they are on", async () => {
+  const run = (file: Record<string, unknown>, extra: Partial<Parameters<typeof runDoctor>[0]> = {}, chain = fakeChain(null)) =>
+    runDoctor({ config: config(file as never), chain, key, fetchImpl: okFetch, canWrite: () => true, mppPackages: () => ({ ok: true }), ...extra });
+  const names = ["Standard payments", "Standard payment account", "Standard payment fees", "Standard payment record", "MPP packages"];
+
+  const off = await run({});
+  assert.deepEqual(off.checks.filter((c) => names.includes(c.name)), []);
+
+  const exact = await run({ payments: { exact: { enabled: true } } });
+  assert.deepEqual(names.map((n) => statusOf(exact, n)), ["pass", undefined, "pass", "pass", undefined], formatDoctor(exact));
+  assert.match(exact.checks.find((c) => c.name === "Standard payments")!.detail, /x402 exact: .*no refund of unused tokens, no judge and no rating/);
+
+  const both = await run({ payments: { exact: { enabled: true }, mppCharge: { enabled: true } } });
+  assert.deepEqual(names.map((n) => statusOf(both, n)), ["pass", undefined, "pass", "pass", "pass"]);
+  assert.match(both.checks.find((c) => c.name === "Standard payments")!.detail, /x402 exact and MPP charge/);
+
+  // The optional packages are missing or at another version: the provider would not start.
+  const missing = await run({ payments: { mppCharge: { enabled: true } } }, { mppPackages: () => ({ ok: false, message: "MPP charge needs @solana/pay-kit 0.15.1 installed beside the kit (found 0.14.0): npm install x" }) });
+  const packages = missing.checks.find((c) => c.name === "MPP packages")!;
+  assert.deepEqual([packages.status, missing.ok], ["fail", false]);
+  assert.match(packages.detail, /found 0\.14\.0\)$/);
+  assert.match(packages.fix!, /npm install @solana\/pay-kit@0\.15\.1 mppx@0\.22\.14/);
+
+  // The record file cannot be written: a paid call that was not served could not be refunded after a restart.
+  const noDisk = await run({ payments: { exact: { enabled: true, file: "/nowhere/exact.jsonl" } } }, { canWrite: (directory) => directory !== dirname(resolve("/nowhere/exact.jsonl")) });
+  assert.deepEqual([statusOf(noDisk, "Standard payment record"), statusOf(noDisk, "Payment memory"), noDisk.ok], ["fail", "pass", false]);
+
+  // A frozen token account with a recovery account ready is a warning for escrow payouts, and a failure for standard payments.
+  const frozen = fakeChain(null);
+  frozen.accounts.set(ata(provider.publicKey).toBase58(), tokenAccount(provider.publicKey, 2));
+  const recovery = Keypair.generate().publicKey;
+  frozen.accounts.set(recovery.toBase58(), tokenAccount(provider.publicKey));
+  const frozenRun = await run({ payoutAccount: recovery.toBase58(), payments: { exact: { enabled: true } } }, {}, frozen);
+  assert.deepEqual([statusOf(frozenRun, "USDC token account"), statusOf(frozenRun, "Standard payment account"), frozenRun.ok], ["warn", "fail", false], formatDoctor(frozenRun));
+
+  // Enough SOL to pass the wallet line, but not many sponsored payments.
+  const low = fakeChain(null);
+  low.accounts.set(provider.publicKey.toBase58(), { ...low.accounts.get(provider.publicKey.toBase58())!, lamports: 15_000_000n });
+  const lowRun = await run({ payments: { exact: { enabled: true } } }, {}, low);
+  const fees = lowRun.checks.find((c) => c.name === "Standard payment fees")!;
+  assert.deepEqual([statusOf(lowRun, "Wallet balance"), fees.status, lowRun.ok], ["pass", "warn", true]);
+  assert.match(fees.detail, /only about 1500 of them/);
 });
 
 test("the wrong cluster stops the run at the RPC line", async () => {
