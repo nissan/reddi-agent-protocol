@@ -45,9 +45,9 @@ export interface RunTarget {
 const CALL_BODY = JSON.stringify({ messages: [{ role: "user", content: "Say hello." }], max_tokens: 16 });
 const PROOF_HEADERS = ["payment-response", "x-payment-response", "payment-receipt", "x-reddi-provider-receipt"];
 
-/** Replaces what differs between runs (the port, the payer) so a recorded line can be compared. */
+/** Replaces what differs between runs (the port, the payer, an offer a client quotes back with the provider's wallet in it) so a recorded line can be compared. */
 function steady(text: string, target: RunTarget): string {
-  return text.split(`${target.origin}${target.basePath ?? ""}`).join("<provider>").split(target.origin).join("<provider>").split(target.context.signer.address).join("<payer>").split(target.context.rpcUrl).join("<rpc>").replace(/\s+/g, " ").trim().slice(0, 300);
+  return text.split(`${target.origin}${target.basePath ?? ""}`).join("<provider>").split(target.origin).join("<provider>").split(target.context.signer.address).join("<payer>").split(target.context.rap?.signer.publicKey.toBase58() ?? "<payer>").join("<payer>").split(target.context.rpcUrl).join("<rpc>").replace(/\s*\{"x402Version".*$/s, " (the offer followed)").replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 export async function runRow(row: ClientRow, target: RunTarget): Promise<RowResult> {
