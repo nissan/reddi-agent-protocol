@@ -47,4 +47,6 @@ Fixed in #1487:
 - The agent secret could be rebuilt from `TRY_RELAY_SECRET` and the ticket id; it is now random. Tickets are bound to network and program.
 - QR records are held to derived ids on every network; a claim taken by the same wallet's concurrent request no longer reports another wallet.
 
+Fixed after the claim (#1493): the page's lookup read the reference's newest 20 transactions, so 20 cheap transactions from strangers after the payer's open hid it from the page. It now lists up to 1,000 and reads them oldest first (the reference is secret until the payer's own transaction lands, so that one is first), trying at most 20 different fee payers. Left over: after a payer's failed attempt has made the reference public, 20 strangers' transactions landed before the retry still hide it from the page. The payer can still claim at `/budget/claim` from the wallet either way, since the page no longer holds the key.
+
 Still to do before mainnet: a re-review of the claim; a dedicated per-network ticket secret instead of `TRY_RELAY_SECRET`; the email confirmation link flow on the claim page; route-level tests; re-check decimals and token program for any Token-2022 token.

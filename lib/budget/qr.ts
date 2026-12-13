@@ -309,8 +309,10 @@ export type BudgetQrChain = {
   ownerOf(address: PublicKey): Promise<string | null>;
 };
 
-/** How many of the reference's newest transactions the page's lookup reads. */
-export const BUDGET_QR_FIND_SIGNATURES = 20;
+/** How many of the reference's transactions the page's lookup lists (the RPC's most for one request). */
+export const BUDGET_QR_FIND_SIGNATURES = 1_000;
+/** How many different fee payers the lookup tries, oldest transaction first. */
+export const BUDGET_QR_FIND_PAYERS = 20;
 
 /**
  * Step 3, for the desktop page: the record of the Budget this QR opened, once
@@ -318,6 +320,11 @@ export const BUDGET_QR_FIND_SIGNATURES = 20;
  * transaction that names the reference, so each candidate's fee payer is only
  * a guess: the address rebuilt from it and the ticket's terms must hold a
  * Budget under RAP's program, which only that payer could have opened there.
+ *
+ * Oldest first: the reference is secret until the payer's own transaction
+ * lands, so that one is the first to name it and strangers can only add
+ * newer ones. Reading the newest few instead would let a handful of cheap
+ * transactions push the payer's open out of sight for good.
  */
 export async function findBudgetQr(
   input: { token: unknown; programId: PublicKey; secret: Buffer; chain: BudgetQrChain; nowMs?: number; env?: Env },
@@ -327,8 +334,10 @@ export async function findBudgetQr(
   if (!ticket) return fail(410, "qr_expired", "This QR has ended. Make a fresh one.");
   const signatures = await input.chain.getSignaturesForAddress(new PublicKey(ticket.reference), { limit: BUDGET_QR_FIND_SIGNATURES }, "confirmed");
   const tried = new Set<string>();
-  for (const s of signatures) {
+  // The RPC lists newest first.
+  for (const s of [...signatures].reverse()) {
     if (s.err) continue;
+    if (tried.size >= BUDGET_QR_FIND_PAYERS) break;
     const payer = await input.chain.feePayerOf(s.signature);
     if (!payer || tried.has(payer)) continue;
     tried.add(payer);
