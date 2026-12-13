@@ -2251,7 +2251,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     if (orphan && (orphan.payer !== caller.payer.toBase58() || (caller.lockSlot !== undefined && orphan.createdSlot !== caller.lockSlot.toString()))) return undefined;
     if (orphan) {
       const where = await reconcileOrphan(orphan);
-      if (where === "landed") return refuse(410, "answer_unavailable", "This lock was settled, but the answer it paid for was lost when the provider restarted. The provider's operator has been alerted.", { charged: true, settleSignature: orphan.signature });
+      if (where === "landed") return refuse(410, "answer_unavailable", "This lock was settled, but the answer it paid for is unavailable. The provider's operator has been alerted.", { charged: true, settleSignature: orphan.signature });
       if (where === "pending") return refuse(503, "settle_pending", "This lock's settle is still being confirmed. Try again shortly.", { charged: "unknown" }, { "retry-after": "10" });
       return refuse(409, "duplicate_nonce", "This lock's earlier settle did not land; nothing was charged, and the lock was given back if it was still there.", { charged: false });
     }
@@ -2281,7 +2281,12 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     const outcome = await settleLock(lock, escrowAddress, requestId, (payout) => meteredSettlement(terms, lock, usage, payout), record, resume);
     if (outcome.ok === "pending") {
       // Held for the same request to collect. If it cannot be held, the sweep still finds the recorded settle.
-      await heldAnswers.hold(call).catch(() => log({ event: "answer_not_held", requestId, escrow, alert: true }));
+      try {
+        await heldAnswers.hold(call);
+      } catch {
+        log({ event: "answer_not_held", requestId, escrow, alert: true });
+        return refuse(503, "answer_not_held", "Settlement is unconfirmed and the answer could not be saved. Do not pay again. Check the settlement signature and contact the provider with this reference.", { charged: "unknown", escrow, settleSignature: outcome.signature });
+      }
       return refuse(503, "settle_pending", "The payment's settle was sent but whether it landed is not known yet, so the answer is held. Send the same request again shortly to get it; you are not charged twice.", { charged: "unknown", escrow, settleSignature: outcome.signature }, { "retry-after": "10" });
     }
     await heldAnswers.drop(escrow).catch(() => undefined);
