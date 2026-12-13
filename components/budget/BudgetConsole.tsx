@@ -266,7 +266,7 @@ export default function BudgetConsole() {
   const [copied, setCopied] = useState(false);
   const [lastSignature, setLastSignature] = useState<string | null>(null);
   /** "Pay with your phone" (#1375): the QR on show, and whether it has ended. */
-  const [phone, setPhone] = useState<{ ticket: string; image: string; url: string; expiresAt: number; ended: boolean } | null>(null);
+  const [phone, setPhone] = useState<{ ticket: string; image: string; url: string; expiresAt: number; ended: boolean; claim?: { budget: string; url: string; image: string } } | null>(null);
   const phoneRun = useRef(0);
   const watching = useRef<string | null>(null);
 
@@ -500,8 +500,9 @@ export default function BudgetConsole() {
 
   /**
    * "Pay with your phone" (#1375): shows a Solana Pay QR for these terms. The
-   * phone wallet that scans it signs the open alone; this page keeps the
-   * agent's key, finds the open by the QR's reference, and switches the key on.
+   * phone wallet that scans it signs the open alone. This page never holds the
+   * agent's key: once the open lands it sends the payer to the claim page,
+   * where the paying wallet makes and claims the key (#1489).
    */
   async function payWithPhone() {
     if (!offer) return;
@@ -525,14 +526,14 @@ export default function BudgetConsole() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ token, total: units.toString(), providerIds: picked, email, judged: judged && offer.judge !== null, ...(offer.openHours ? { openHours } : {}) }),
       });
-      const body = (await response.json()) as { ticket?: string; agentSecret?: string; solanaPayUrl?: string; expiresAt?: number };
-      if (!response.ok || !body.ticket || !body.agentSecret || !body.solanaPayUrl || !body.expiresAt) {
+      const body = (await response.json()) as { ticket?: string; solanaPayUrl?: string; expiresAt?: number };
+      if (!response.ok || !body.ticket || !body.solanaPayUrl || !body.expiresAt) {
         setMessage(errorText(body, "The QR could not be made. Nothing was signed."));
         return;
       }
       const image = await QRCode.toDataURL(body.solanaPayUrl, { margin: 1, width: 300, errorCorrectionLevel: "M" });
       setPhone({ ticket: body.ticket, image, url: body.solanaPayUrl, expiresAt: body.expiresAt, ended: false });
-      void watchPhone(run, body.ticket, body.agentSecret, body.expiresAt);
+      void watchPhone(run, body.ticket, body.expiresAt);
     } catch {
       setMessage("The QR could not be made. Nothing was signed; try again.");
     } finally {
@@ -540,7 +541,7 @@ export default function BudgetConsole() {
     }
   }
 
-  async function watchPhone(run: number, ticket: string, agentSecret: string, expiresAt: number) {
+  async function watchPhone(run: number, ticket: string, expiresAt: number) {
     // Polls a little past the QR's end: a wallet can sign just before it and land just after.
     while (phoneRun.current === run && Date.now() < (expiresAt + 120) * 1000) {
       try {
@@ -548,13 +549,11 @@ export default function BudgetConsole() {
         const body = (await response.json()) as { state?: string; id?: string; budget?: string };
         if (phoneRun.current !== run) return;
         if (response.ok && body.state === "found" && body.id && body.budget) {
-          const key = `${agentSecret}.${body.id}`;
-          setPhone(null);
-          setKey(key);
-          setKeyModel(offer?.providers.find((p) => p.id === picked[0])?.model ?? null);
-          writePending({ id: body.id, budget: body.budget, key });
-          setWaiting({ id: body.id, budget: body.budget });
-          void activate(body.id, body.budget);
+          const url = `${window.location.origin}/budget/claim?b=${encodeURIComponent(body.budget)}`;
+          const image = await QRCode.toDataURL(url, { margin: 1, width: 300, errorCorrectionLevel: "M" });
+          if (phoneRun.current !== run) return;
+          const budget = body.budget;
+          setPhone((current) => (current ? { ...current, claim: { budget, url, image } } : current));
           return;
         }
         if (!response.ok && response.status !== 503 && response.status !== 429) {
@@ -867,7 +866,22 @@ export default function BudgetConsole() {
                       <button type="button" onClick={payWithPhone} disabled={busy !== null} className={quiet} data-testid="budget-phone-start">
                         {busy === "phone" ? "Making the QR…" : "Pay with your phone instead"}
                       </button>
-                      <span className="text-sm text-gray-400">No wallet in this browser? Scan a QR with your phone wallet, set to {NETWORK_LABEL}. It signs once, and the agent&apos;s key shows here.</span>
+                      <span className="text-sm text-gray-400">No wallet in this browser? Scan a QR with your phone wallet, set to {NETWORK_LABEL}. It pays once, then claims the agent&apos;s key on the phone.</span>
+                    </div>
+                  ) : phone.claim ? (
+                    <div className={`${card} flex flex-wrap items-start gap-6`} aria-live="polite" data-testid="budget-phone-claim">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={phone.claim.image} alt="QR code that opens the claim page for this Budget's agent key" width={300} height={300} className="rounded-xl bg-white p-2" />
+                      <div className="max-w-md space-y-3 text-sm leading-6 text-gray-200">
+                        <p className="font-semibold text-white">Paid. Now claim your agent&apos;s key with the same wallet.</p>
+                        <p>
+                          Open this on your phone, in your wallet app&apos;s own browser (Phantom or Solflare). Connect the wallet that paid, give an email for alerts and sign once. The key is made and shown
+                          there, on your phone, and only there.
+                        </p>
+                        <p className="text-gray-400">Claim it within the hour. A Budget whose key is never claimed cannot be spent: close it from this page with your wallet to get everything back.</p>
+                        <p className="break-all text-gray-400">{phone.claim.url}</p>
+                        <button type="button" onClick={cancelPhone} className={quiet}>Done</button>
+                      </div>
                     </div>
                   ) : (
                     <div className={`${card} flex flex-wrap items-start gap-6`} aria-live="polite">
@@ -878,8 +892,8 @@ export default function BudgetConsole() {
                           <p data-testid="budget-phone-ended">This QR has ended, or another wallet already used it. Nothing was opened from this page.</p>
                         ) : (
                           <>
-                            <p>Scan with a Solana Pay wallet such as Phantom or Solflare, set to {NETWORK_LABEL}. Check the amount, then approve. This page shows your agent&apos;s key once the Budget is open.</p>
-                            <p className="text-gray-400">Only scan a QR on a page you opened yourself: the agent&apos;s key goes to the page that shows the QR. This one ends after 8 minutes.</p>
+                            <p>Scan with a Solana Pay wallet such as Phantom or Solflare, set to {NETWORK_LABEL}. Check the amount, then approve. Next you claim the agent&apos;s key with the same wallet.</p>
+                            <p className="text-gray-400">The key is made on your phone when you claim it, never on this page. This QR ends after 8 minutes.</p>
                             <a href={phone.url} className="inline-block text-brand-green underline md:hidden" data-testid="budget-phone-link">Open in my wallet app</a>
                           </>
                         )}

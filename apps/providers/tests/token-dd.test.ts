@@ -4,7 +4,7 @@ import test from "node:test";
 import { UpstreamError, UpstreamRefusal, type PgPool, type Upstream, type UpstreamRequest } from "@redditech/provider-kit";
 import { loadProvider, PROVIDERS, type ProviderName } from "../lib/providers.ts";
 import { gatherEvidence, readMint } from "../lib/token-dd/packs.ts";
-import { HttpTokenSources, type SourceResponse, type TokenSources } from "../lib/token-dd/sources.ts";
+import { HttpTokenSources, rpcErrorText, type SourceResponse, type TokenSources } from "../lib/token-dd/sources.ts";
 import { createTokenDueDiligenceUpstream, MIN_MAX_TOKENS, readRequest, type Brief, type Prompts } from "../lib/token-dd/upstream.ts";
 import type { SourceName } from "../lib/token-dd/types.ts";
 
@@ -17,7 +17,7 @@ const BODIES = {
   price: { [MINT]: { usdPrice: 0.4221, blockId: 389000001, decimals: 6, priceChange24h: -3.0 } },
   token: [
     { id: "ACMEfake1111111111111111111111111111111111111", symbol: "ACME", name: "ACME look-alike", circSupply: 999999999, holderCount: 12 },
-    { id: MINT, name: "Acme Protocol", symbol: "ACME", decimals: 6, circSupply: 101200000, totalSupply: 250000000, holderCount: 21650 },
+    { id: MINT, name: "Acme Protocol", symbol: "ACME", decimals: 6, circSupply: 101200000, totalSupply: 250000000, holderCount: 21650, audit: { mintAuthorityDisabled: true, topHoldersPercentage: 14.986162731922303 } },
   ],
   dex: [
     { chainId: "solana", dexId: "orca", pairAddress: "9vqYJjDUFecLL2xPUC4Rc7hyCtZ6iJ4mDiVZX7aFXoAe", baseToken: { address: MINT, symbol: "ACME" }, quoteToken: { address: USDC, symbol: "USDC" }, priceUsd: "0.4225", txns: { h24: { buys: 400, sells: 380 } }, volume: { h24: 210000 }, priceChange: { h24: -2.9 }, liquidity: { usd: 480000 }, fdv: 105625000, marketCap: 42757000 },
@@ -325,4 +325,63 @@ test("the due-diligence provider needs all four role prompts and a model key, an
   assert.ok(loaded.ok, loaded.ok ? "" : loaded.message);
   assert.equal(loaded.provider.config.systemPrompt, Object.values(ROLE_PROMPTS).join("\n\n"));
   assert.ok(loaded.provider.config.terms.maxOutputTokens >= MIN_MAX_TOKENS);
+});
+
+test("an RPC error is reported by its code and a cleaned message, never with an address or a key", async () => {
+  assert.equal(rpcErrorText({ code: -32010, message: "JUP... excluded from account secondary indexes; this RPC method unavailable for key" }), "RPC error -32010: JUP... excluded from account secondary indexes; this RPC method unavailable for key");
+  assert.equal(rpcErrorText({ code: -32000, message: "upstream https://mainnet.helius-rpc.com/?api-key=0f1e2d3c-aaaa-bbbb-cccc-1234567890ab failed for 0f1e2d3c-aaaa-bbbb-cccc-1234567890ab" }), "RPC error -32000: upstream failed for");
+  assert.equal(rpcErrorText({ message: 42 }), "RPC returned an error");
+  // Through the source: the detail is logged, and the evidence keeps a reason with no number for a model to repeat.
+  const logged: Record<string, unknown>[] = [];
+  const fetchImpl = (async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Too many accounts requested" } }), { status: 200 })) as typeof fetch;
+  const largest = await new HttpTokenSources({ rpcUrl: "https://rpc.example/?api-key=secret-key-value-000000000000", fetchImpl, largestAccountsRetryDelayMs: 1, log: (event) => logged.push(event) }).largestAccounts(MINT);
+  // The scan is tried three times, and each refusal is logged.
+  assert.deepEqual(logged, Array.from({ length: 3 }, () => ({ event: "token_dd_rpc_error", method: "getTokenLargestAccounts", detail: "RPC error -32602: Too many accounts requested" })));
+  assert.equal(largest.error, "RPC returned an error");
+  const e = await gatherEvidence(MINT, sources({ largest }));
+  const share = e.packs.safety.observations.find((o) => o.metric === "largest_holder_share")!;
+  assert.equal(share.note, "Solana RPC did not answer (RPC returned an error).");
+  assert.ok(!JSON.stringify([e, logged]).includes("secret-key-value"));
+});
+
+test("the volume note carries no number of its own, so a sentence about volume is not withheld for an uncited count", async () => {
+  const e = await gatherEvidence(MINT, sources());
+  const volume = e.packs.market.observations.find((o) => o.metric === "volume_24h")!;
+  assert.ok(volume.note && !/\d/.test(volume.note));
+});
+
+test("Jupiter's top-holders figure is its own observation, so concentration is still reported when the holder scan is refused", async () => {
+  const refused = response("solana-rpc", "getTokenLargestAccounts", { error: { code: -32603, message: "account index service overloaded, please try again." } }, 502);
+  const e = await gatherEvidence(MINT, sources({ largest: { ...refused, error: "RPC returned an error" } }));
+  const obs = e.packs.safety.observations;
+  const jupiter = obs.find((o) => o.metric === "top_holders_share_jupiter")!;
+  assert.equal(jupiter.value, 14.99);
+  assert.equal(jupiter.unit, "percent");
+  assert.equal(jupiter.source.name, "jupiter-tokens");
+  assert.equal(obs.at(-1), jupiter, "added last, so the earlier IDs keep their numbers");
+  assert.ok(jupiter.note && !/\d/.test(jupiter.note));
+  assert.notEqual(obs.find((o) => o.metric === "top10_holder_share")!.coverage, "present");
+  // A token Jupiter has no figure for says so rather than guessing.
+  const bare = await gatherEvidence(MINT, sources({ token: response("jupiter-tokens", "/tokens/v2/search", [{ id: MINT, name: "Acme Protocol", symbol: "ACME", holderCount: 5 }]) }));
+  const none = bare.packs.safety.observations.find((o) => o.metric === "top_holders_share_jupiter")!;
+  assert.notEqual(none.coverage, "present");
+  assert.equal(none.note, "Jupiter gives no top-holders figure for this token.");
+});
+
+test("the holder scan is tried again after an RPC error and stops at the first answer", async () => {
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls++;
+    return new Response(JSON.stringify(calls < 3 ? { jsonrpc: "2.0", id: 1, error: { code: -32603, message: "account index service overloaded, please try again." } } : BODIES.largest), { status: 200 });
+  }) as typeof fetch;
+  const logged: Record<string, unknown>[] = [];
+  const largest = await new HttpTokenSources({ rpcUrl: "https://rpc.example", fetchImpl, largestAccountsRetryDelayMs: 1, log: (event) => logged.push(event) }).largestAccounts(MINT);
+  assert.equal(calls, 3);
+  assert.equal(largest.status, 200);
+  assert.equal(logged.length, 2);
+  // Still refused after three attempts: the error stands, and it is not tried a fourth time.
+  calls = -10;
+  const failed = await new HttpTokenSources({ rpcUrl: "https://rpc.example", fetchImpl, largestAccountsRetryDelayMs: 1, log: () => {} }).largestAccounts(MINT);
+  assert.equal(calls, -7);
+  assert.equal(failed.error, "RPC returned an error");
 });

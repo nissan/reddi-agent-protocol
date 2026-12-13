@@ -48,10 +48,28 @@ export interface HttpTokenSourcesOptions {
   timeoutMs?: number;
   /** Limit for getTokenLargestAccounts, which scans every token account of the mint. */
   largestAccountsTimeoutMs?: number;
+  /** Pause before the holder scan is tried again after an RPC error (default 1 s). */
+  largestAccountsRetryDelayMs?: number;
   jupiterApiKey?: string;
+  /** Where an RPC error's detail is logged. Default: a JSON line on stderr. */
+  log?: (event: Record<string, unknown>) => void;
 }
 
 export const PUBLIC_MAINNET_RPC = "https://api.mainnet-beta.solana.com";
+
+/**
+ * What a JSON-RPC error says, for the log: its code and a short, cleaned message. Anything
+ * shaped like a URL or a long token is dropped, so an RPC that echoes its own address can never leak the key in it.
+ */
+export function rpcErrorText(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  const raw = (error as { message?: unknown } | null)?.message;
+  const message = typeof raw === "string"
+    ? raw.replace(/\S*(?::\/\/|api-key|apikey)\S*/gi, "").replace(/[A-Za-z0-9_-]{24,}/g, "").replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)
+    : "";
+  const coded = typeof code === "number" && Number.isSafeInteger(code) ? `RPC error ${code}` : "RPC returned an error";
+  return message ? `${coded}: ${message}` : coded;
+}
 
 export class HttpTokenSources implements TokenSources {
   private readonly fetchImpl: typeof fetch;
@@ -110,7 +128,11 @@ export class HttpTokenSources implements TokenSources {
 
   private async rpc(method: string, params: unknown[], timeoutMs = this.timeoutMs): Promise<SourceResponse> {
     const r = await this.http("solana-rpc", this.opts.rpcUrl, method, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }, timeoutMs);
-    return r.status === 200 && (r.body as { error?: unknown } | null)?.error ? { ...r, status: 502, error: "RPC returned an error" } : r;
+    const failure = r.status === 200 ? (r.body as { error?: unknown } | null)?.error : undefined;
+    if (!failure) return r;
+    // The detail goes to the log, not the evidence: a code in a note is a number a model may repeat, and the checker would withhold that sentence.
+    (this.opts.log ?? ((event) => console.warn(JSON.stringify(event))))({ event: "token_dd_rpc_error", method, detail: rpcErrorText(failure) });
+    return { ...r, status: 502, error: "RPC returned an error" };
   }
 
   mintAccount(mint: string) {
@@ -119,7 +141,21 @@ export class HttpTokenSources implements TokenSources {
   tokenSupply(mint: string) {
     return this.rpc("getTokenSupply", [mint, { commitment: "confirmed" }]);
   }
-  largestAccounts(mint: string) {
-    return this.rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }], this.opts.largestAccountsTimeoutMs ?? 20_000);
+  /**
+   * The holder scan. An RPC can answer it with a passing error ("account index service overloaded, please try
+   * again"), so an RPC error is tried again, up to three attempts inside the one time limit.
+   */
+  async largestAccounts(mint: string) {
+    const limit = this.opts.largestAccountsTimeoutMs ?? 20_000;
+    const started = Date.now();
+    let last: SourceResponse | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const left = limit - (Date.now() - started);
+      if (last && left < 2_000) break;
+      if (last) await new Promise((resolve) => setTimeout(resolve, this.opts.largestAccountsRetryDelayMs ?? 1_000));
+      last = await this.rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }], Math.max(1_000, limit - (Date.now() - started)));
+      if (last.error !== "RPC returned an error") break;
+    }
+    return last!;
   }
 }

@@ -19,7 +19,7 @@ import { createHash } from "crypto";
 import { rpcClientKey } from "@/lib/rpc/rate-limit";
 import type { BudgetNetwork } from "./network";
 
-export type BudgetRoute = "prepare" | "start" | "read" | "chat" | "connect" | "connect_server" | "mcp_call";
+export type BudgetRoute = "prepare" | "start" | "qr_pay" | "qr_claim" | "read" | "chat" | "connect" | "connect_server" | "mcp_call";
 type Scope = "ip" | "key" | "payer" | "global";
 type Rule = { scope: Scope; windowSeconds: number; limit: number };
 
@@ -33,6 +33,21 @@ export const BUDGET_RATE_RULES: Record<BudgetRoute, Rule[]> = {
     { scope: "ip", windowSeconds: 3_600, limit: 10 },
     { scope: "payer", windowSeconds: 3_600, limit: 6 },
     { scope: "global", windowSeconds: 3_600, limit: 200 },
+  ],
+  // The phone wallet's Solana Pay POST (#1375). Anyone can post any wallet's address there, so it is
+  // never counted against a payer (a stranger could lock a wallet out) and has its own global ceiling
+  // (or anyone could use up the connected-wallet opens). `key` is the QR's ticket id: only after the
+  // ticket has been checked, so junk links count only per client.
+  qr_pay: [
+    { scope: "ip", windowSeconds: 3_600, limit: 20 },
+    { scope: "key", windowSeconds: 3_600, limit: 6 },
+    { scope: "global", windowSeconds: 3_600, limit: 400 },
+  ],
+  // The paying wallet's claim of a QR Budget's key (#1489). `key` is the Budget's record id; the
+  // signature is checked after, so like `qr_pay` it is never counted against the payer.
+  qr_claim: [
+    { scope: "ip", windowSeconds: 3_600, limit: 60 },
+    { scope: "key", windowSeconds: 3_600, limit: 20 },
   ],
   read: [{ scope: "ip", windowSeconds: 60, limit: 120 }],
   chat: [
@@ -108,7 +123,7 @@ export async function budgetRateLimited(
   route: BudgetRoute,
   input: { network: BudgetNetwork; counter: DurableCounter | undefined; key?: string; payer?: string; headers?: Record<string, string> },
 ): Promise<Response | undefined> {
-  const failClosed = input.network === "solana-mainnet-beta" && (route === "prepare" || route === "start");
+  const failClosed = input.network === "solana-mainnet-beta" && (route === "prepare" || route === "start" || route === "qr_pay");
   const refuse = (status: number, code: string, message: string, extra: Record<string, string> = {}) =>
     new Response(JSON.stringify({ error: { code, message }, charged: false }), { status, headers: { ...JSON_HEADERS, ...(input.headers ?? {}), ...extra } });
   if (!input.counter) return failClosed ? refuse(503, "rate_limit_unavailable", "New Budgets are paused for a moment. Nothing was signed; try again shortly.") : undefined;
