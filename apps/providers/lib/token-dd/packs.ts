@@ -158,7 +158,7 @@ export async function gatherEvidence(mint: string, sources: TokenSources): Promi
   m.read("price_24h_change", "percent", price, `/${mint}/priceChange24h`, num(priceRow?.priceChange24h) ?? undefined, { note: "Jupiter's 24-hour price change." });
   const volumes = pairs.map((x) => num(x.p.volume?.h24)).filter((n): n is number => n !== null);
   if (volumes.length) {
-    m.computed("volume_24h", "USD", round(volumes.reduce((a, b) => a + b, 0), 2), "sum of 24-hour volume over the returned pools", [], dex, `Sum over the ${volumes.length} on-chain pools DexScreener returned. Trading on exchanges is not included.`);
+    m.computed("volume_24h", "USD", round(volumes.reduce((a, b) => a + b, 0), 2), "sum of 24-hour volume over the returned pools", [], dex, "Sum over the on-chain pools DexScreener returned, which are a sample and not every pool. Trading on exchanges is not included.");
   } else m.read("volume_24h", "USD", dex, "/*/volume/h24", undefined);
   m.read("market_cap", "USD", dex, deepestBase ? `/${deepestBase.index}/marketCap` : "/*/marketCap", num(deepestBase?.p.marketCap) ?? undefined, {
     note: "DexScreener's figure from the deepest pool. Sources count circulating supply differently, so treat it as approximate.",

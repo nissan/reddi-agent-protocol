@@ -49,9 +49,25 @@ export interface HttpTokenSourcesOptions {
   /** Limit for getTokenLargestAccounts, which scans every token account of the mint. */
   largestAccountsTimeoutMs?: number;
   jupiterApiKey?: string;
+  /** Where an RPC error's detail is logged. Default: a JSON line on stderr. */
+  log?: (event: Record<string, unknown>) => void;
 }
 
 export const PUBLIC_MAINNET_RPC = "https://api.mainnet-beta.solana.com";
+
+/**
+ * What a JSON-RPC error says, for the log: its code and a short, cleaned message. Anything
+ * shaped like a URL or a long token is dropped, so an RPC that echoes its own address can never leak the key in it.
+ */
+export function rpcErrorText(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  const raw = (error as { message?: unknown } | null)?.message;
+  const message = typeof raw === "string"
+    ? raw.replace(/\S*(?::\/\/|api-key|apikey)\S*/gi, "").replace(/[A-Za-z0-9_-]{24,}/g, "").replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)
+    : "";
+  const coded = typeof code === "number" && Number.isSafeInteger(code) ? `RPC error ${code}` : "RPC returned an error";
+  return message ? `${coded}: ${message}` : coded;
+}
 
 export class HttpTokenSources implements TokenSources {
   private readonly fetchImpl: typeof fetch;
@@ -110,7 +126,11 @@ export class HttpTokenSources implements TokenSources {
 
   private async rpc(method: string, params: unknown[], timeoutMs = this.timeoutMs): Promise<SourceResponse> {
     const r = await this.http("solana-rpc", this.opts.rpcUrl, method, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }, timeoutMs);
-    return r.status === 200 && (r.body as { error?: unknown } | null)?.error ? { ...r, status: 502, error: "RPC returned an error" } : r;
+    const failure = r.status === 200 ? (r.body as { error?: unknown } | null)?.error : undefined;
+    if (!failure) return r;
+    // The detail goes to the log, not the evidence: a code in a note is a number a model may repeat, and the checker would withhold that sentence.
+    (this.opts.log ?? ((event) => console.warn(JSON.stringify(event))))({ event: "token_dd_rpc_error", method, detail: rpcErrorText(failure) });
+    return { ...r, status: 502, error: "RPC returned an error" };
   }
 
   mintAccount(mint: string) {

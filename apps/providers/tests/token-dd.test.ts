@@ -4,7 +4,7 @@ import test from "node:test";
 import { UpstreamError, UpstreamRefusal, type PgPool, type Upstream, type UpstreamRequest } from "@redditech/provider-kit";
 import { loadProvider, PROVIDERS, type ProviderName } from "../lib/providers.ts";
 import { gatherEvidence, readMint } from "../lib/token-dd/packs.ts";
-import { HttpTokenSources, type SourceResponse, type TokenSources } from "../lib/token-dd/sources.ts";
+import { HttpTokenSources, rpcErrorText, type SourceResponse, type TokenSources } from "../lib/token-dd/sources.ts";
 import { createTokenDueDiligenceUpstream, MIN_MAX_TOKENS, readRequest, type Brief, type Prompts } from "../lib/token-dd/upstream.ts";
 import type { SourceName } from "../lib/token-dd/types.ts";
 
@@ -325,4 +325,26 @@ test("the due-diligence provider needs all four role prompts and a model key, an
   assert.ok(loaded.ok, loaded.ok ? "" : loaded.message);
   assert.equal(loaded.provider.config.systemPrompt, Object.values(ROLE_PROMPTS).join("\n\n"));
   assert.ok(loaded.provider.config.terms.maxOutputTokens >= MIN_MAX_TOKENS);
+});
+
+test("an RPC error is reported by its code and a cleaned message, never with an address or a key", async () => {
+  assert.equal(rpcErrorText({ code: -32010, message: "JUP... excluded from account secondary indexes; this RPC method unavailable for key" }), "RPC error -32010: JUP... excluded from account secondary indexes; this RPC method unavailable for key");
+  assert.equal(rpcErrorText({ code: -32000, message: "upstream https://mainnet.helius-rpc.com/?api-key=0f1e2d3c-aaaa-bbbb-cccc-1234567890ab failed for 0f1e2d3c-aaaa-bbbb-cccc-1234567890ab" }), "RPC error -32000: upstream failed for");
+  assert.equal(rpcErrorText({ message: 42 }), "RPC returned an error");
+  // Through the source: the detail is logged, and the evidence keeps a reason with no number for a model to repeat.
+  const logged: Record<string, unknown>[] = [];
+  const fetchImpl = (async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Too many accounts requested" } }), { status: 200 })) as typeof fetch;
+  const largest = await new HttpTokenSources({ rpcUrl: "https://rpc.example/?api-key=secret-key-value-000000000000", fetchImpl, log: (event) => logged.push(event) }).largestAccounts(MINT);
+  assert.deepEqual(logged, [{ event: "token_dd_rpc_error", method: "getTokenLargestAccounts", detail: "RPC error -32602: Too many accounts requested" }]);
+  assert.equal(largest.error, "RPC returned an error");
+  const e = await gatherEvidence(MINT, sources({ largest }));
+  const share = e.packs.safety.observations.find((o) => o.metric === "largest_holder_share")!;
+  assert.equal(share.note, "Solana RPC did not answer (RPC returned an error).");
+  assert.ok(!JSON.stringify([e, logged]).includes("secret-key-value"));
+});
+
+test("the volume note carries no number of its own, so a sentence about volume is not withheld for an uncited count", async () => {
+  const e = await gatherEvidence(MINT, sources());
+  const volume = e.packs.market.observations.find((o) => o.metric === "volume_24h")!;
+  assert.ok(volume.note && !/\d/.test(volume.note));
 });
