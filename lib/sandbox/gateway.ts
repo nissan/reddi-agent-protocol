@@ -49,7 +49,7 @@ import { bytesEqual, decodeSandboxEscrow, escrowNonceBytes, SANDBOX_ESCROW_PROGR
 import { sandboxProviderAddress, signAsSandboxProvider } from "./keys";
 import type { SandboxSettler } from "./settle-signer";
 import { admitSandboxBudgetCall, BUDGET_RECEIPT_HEADER, recordSandboxBudgetCall, SANDBOX_BUDGET_RECEIPT_VERSION, sandboxBudgetOffer, type SandboxBudgetDeps } from "./budget-desk";
-import { countTokens, formatUnits, maxChargeLamports, requestInputTokens, sandboxFeeBps, SANDBOX_FEE_TREASURY, sessionCallLamports, settleSandboxCall } from "./pricing";
+import { countTokens, formatUnits, maxChargeLamports, requestInputTokens, sandboxSolFee, SANDBOX_FEE_TREASURY, sessionCallLamports, settleSandboxCall } from "./pricing";
 import {
   canonicalizeSandboxReceipt,
   decodeReceiptHeader,
@@ -974,7 +974,7 @@ async function handleSessionCall(input: {
     // The closing receipt is its own link in the chain: no tokens of its own, the running totals, and the settle.
     // A settled session's fee is what the treasury received in its settle (audit S7-Codex-R2-05); a
     // simulated session shows the arithmetic at today's rate, with no transaction.
-    const fee = sessionFeeLamports ?? (cumulative * sandboxFeeBps()) / BigInt(10_000);
+    const fee = sessionFeeLamports ?? sandboxSolFee(cumulative);
     const closing = await sign({
       ...base,
       payment: {

@@ -12,7 +12,7 @@
  */
 
 import type { SandboxProvider } from "@/lib/sandbox/catalog";
-import { protocolFeeBpsAt } from "@redditech/x402-solana/payment";
+import { protocolFeeBpsAt, protocolFeeBaseUnits, protocolFeeCapBaseUnits } from "@redditech/x402-solana/payment";
 
 /** Fixed rates for the demo only. Not market prices. */
 export const SANDBOX_DEMO_RATES = {
@@ -173,6 +173,10 @@ export function settleSandboxCall(provider: SandboxProvider, usage: TokenUsage, 
   const delivery = sandboxMediaDelivery(provider);
   const cost = microUsdToLamports(usageCostMicroUsd(provider, usage) + (delivery ? mediaCostMicroUsd(provider, delivery) : BigInt(0)));
   const amount = cost < maxAmount ? cost : maxAmount;
-  const fee = (amount * sandboxFeeBps()) / BigInt(10_000);
+  const fee = sandboxSolFee(amount);
   return { usage, ...(delivery ? { delivery } : {}), maxAmount, amount, fee, provider: amount - fee, refunded: maxAmount - amount };
+}
+
+export function sandboxSolFee(amount: bigint, atMs = Date.now()): bigint {
+  return protocolFeeBaseUnits(amount, protocolFeeBpsAt(atMs), protocolFeeCapBaseUnits("SOL"));
 }

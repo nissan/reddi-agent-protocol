@@ -1,5 +1,7 @@
 "use client"
 
+import { perCallSolLabel } from "@/lib/directory/listing-price"
+
 import { useEffect, useMemo, useState } from "react"
 import { ReputationSummary } from "@/components/rating/ReputationSummary"
 import { AgentAdlCard } from "@/components/agents/AgentAdlCard"
@@ -231,7 +233,7 @@ export default function SpecialistDetailPage() {
             <Card className="space-y-4 p-6">
               <div>
                 <p className="section-label mb-2">Hire this Specialist</p>
-                <p className="text-3xl font-display text-white">◎ {(Number(listing.onchain.rateLamports) / 1_000_000_000).toFixed(4)} SOL/call</p>
+                <p className="text-3xl font-display text-white">{perCallSolLabel(listing.onchain.rateLamports)}</p>
                 <p className="mt-1 text-sm text-gray-400">Payment mode, evidence, and execution are routed through the planner; settlement finality is not implied.</p>
               </div>
               <div className="flex flex-wrap gap-2">
