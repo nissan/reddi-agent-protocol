@@ -43,7 +43,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.7.0",
+    "@anthropic-ai/sdk": "1.12.0",
     "@redditech/agent-protocol": "file:../agent-protocol",
     "@redditech/x402-solana": "file:../x402-solana",
     "@solana/kit": "8.6.0",
