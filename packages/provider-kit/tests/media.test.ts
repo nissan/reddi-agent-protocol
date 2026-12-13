@@ -124,7 +124,8 @@ test("the media config fails closed", () => {
   assert.match(errors({ ...base, network: "solana-mainnet-beta" }, { SOLANA_RPC_URL: "https://rpc.example" }).join(), /mock results cannot be sold on mainnet/);
   assert.match(errors({ ...base, media: { ...base.media, limits: { maxSecond: 5 } } }).join(), /media.limits.maxSecond: not a setting this kit knows/);
   assert.match(errors({ ...base, media: { ...base.media, kind: "music" } }).join(), /media.kind/);
-  assert.match(errors({ ...base, media: { ...base.media, adapter: { type: "command", run: "rm -rf /" } } }).join(), /media.adapter.type/);
+  assert.match(errors({ ...base, media: { ...base.media, adapter: { type: "command", run: "rm -rf /" } } }).join(), /media\.adapter\.run: not a setting this kit knows.*media\.adapter\.command: must be the full path/);
+  assert.match(errors({ ...base, media: { ...base.media, adapter: { type: "shell" } } }).join(), /media.adapter.type/);
   assert.match(errors({ ...base, media: { ...base.media, adapter: { type: "openai-images", baseUrl: "http://localhost:1/v1" } } }).join(), /makes images only/);
   assert.match(errors({ ...base, media: { ...base.media, adapter: { type: "openai-speech", baseUrl: "http://localhost:1/v1?key=1", voices: ["a"] } } }).join(), /media.adapter.baseUrl/);
   assert.match(errors({ ...base, media: { ...base.media, adapter: { type: "openai-speech", baseUrl: "http://localhost:1/v1" } } }).join(), /media.adapter.voices/);

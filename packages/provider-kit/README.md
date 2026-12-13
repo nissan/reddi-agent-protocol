@@ -131,7 +131,7 @@ writes a config with a `media` section and a mock model, so you can try the whol
 ```
 
 - `kind` is `speech`, `image` or `video`. One provider sells one kind; run a second provider for a second kind.
-- `adapter` is the model the kit calls. `openai-speech` posts to `<baseUrl>/audio/speech` (Kokoro-FastAPI, LocalAI, a hosted speech API). `openai-images` posts to `<baseUrl>/images/generations` and takes the image inline only (`b64_json`); an answer that carries a link instead is refused, so the kit never fetches an address a model server names. `mock` makes a tone, a flat image or a one-second clip, and is refused on mainnet. A hosted API's key is read from the environment variable `apiKeyEnv` names (default `MEDIA_API_KEY`), never from the config. `comfyui` runs a workflow of your own for images or video; see "ComfyUI" below.
+- `adapter` is the model the kit calls. `openai-speech` posts to `<baseUrl>/audio/speech` (Kokoro-FastAPI, LocalAI, a hosted speech API). `openai-images` posts to `<baseUrl>/images/generations` and takes the image inline only (`b64_json`); an answer that carries a link instead is refused, so the kit never fetches an address a model server names. `mock` makes a tone, a flat image or a one-second clip, and is refused on mainnet. A hosted API's key is read from the environment variable `apiKeyEnv` names (default `MEDIA_API_KEY`), never from the config. `comfyui` runs a workflow of your own for images or video; see "ComfyUI" below. `command` runs a program of your own for any model the others do not reach; see "Your own program" below.
 - `price.perSecond` (speech, video) or `price.perImage` replaces the two token prices. The kit states it in your ADL as an output unit: one output token is one millisecond, or one image.
 - A media provider has no `upstream`, no `systemPrompt` and no sessions, and the serverless build refuses a `media` config, since results live on a disk.
 
@@ -159,6 +159,33 @@ For images or video from a model on your own GPU, build the workflow in ComfyUI,
 - The job waits in ComfyUI's queue behind your own work, so set `limits.jobTimeoutSeconds` to cover the wait (up to 3600, one hour; a one-call `run` still has about four minutes). A job past its time limit fails uncharged and is taken out of the queue; the kit interrupts ComfyUI only when the running job is its own, never your other renders.
 - Keep ComfyUI on this machine or your own network and never expose its port: only the kit should reach it. `rap-provider doctor` checks ComfyUI answers and reports its queue, but runs no test job, because that would use your GPU. Try one paid job on devnet before you list.
 - While your GPU is busy (`capacity.busyCheck`), new jobs are turned away before a buyer reserves anything, but status and collect of jobs already taken still answer.
+
+### Your own program
+
+For a model no other adapter reaches (a Python script around a voice model, a command-line renderer), the kit can run a program of yours once for each job:
+
+```json
+"media": {
+  "kind": "speech",
+  "adapter": {
+    "type": "command",
+    "command": "/usr/bin/python3",
+    "args": ["/home/me/voice/make.py", "{job}", "{out}"],
+    "passEnv": ["CUDA_VISIBLE_DEVICES"],
+    "voices": ["amy", "joe"]
+  },
+  "limits": { "maxSeconds": 60, "jobTimeoutSeconds": 300 }
+}
+```
+
+- For each job the kit makes a fresh folder and writes the checked job into `job.json`: `{ "kind", "prompt", "voice"?, "count"?, "size"?, "seconds"?, "out", "extensions", "maxFileBytes" }`. Your program reads it, writes its result into the `out` folder, and exits with 0. `{job}` and `{out}` in `args` become those two paths; the same paths are in the environment as `RAP_JOB_FILE` and `RAP_OUT_DIR`.
+- Results are the plain files in `out` with the kind's own types: WAV or FLAC for speech, PNG, JPEG or WebP for images, MP4 for video. Files are taken in name order, as many as the job asked for. Folders, links, other types and anything written elsewhere are ignored. The kit then checks and measures each file itself, so the bill never rests on what the program says.
+- The buyer's prompt is never put on the command line or in the environment, and there is no shell: `command` must be the full path of the program (name the interpreter, with your script in `args`; a `.bat` or `.cmd` file is refused), and `{job}` and `{out}` are the only placeholders. Read the prompt from the job file as text, and do not pass it to a shell or `eval` in your own code.
+- The program gets a small environment: `PATH`, the home and temp folders, the names you list in `passEnv`, and the fixed values in `env`. The kit's own settings (the key path, the RPC address, API keys) are not handed over and cannot be listed.
+- A job past `limits.jobTimeoutSeconds` is stopped, together with every process the program started, and fails uncharged. So does one that exits with an error, writes no usable file, or writes more than the file limit. The buyer is told only that the program could not make the result; its last error output is kept for you in `<results.dir>/work/last-error.txt`.
+- `voices` (speech) and `sizes` (images) list what a buyer may ask for; without them a job that names a voice or a size is refused. Each job folder is deleted when its job ends.
+- The kit cannot sandbox your program: it runs as your user and can do whatever you can. Run the provider as a user that holds nothing else of value, and keep the program's own inputs to the job file.
+- `rap-provider doctor` runs one small unpaid job through the program, which uses your GPU for a moment.
 
 ### How a buyer runs a job
 

@@ -17,6 +17,8 @@ export type MediaAdapterConfig =
   /** A server with OpenAI's `POST /audio/speech`, such as a local Kokoro server. */
   | { type: "comfyui"; baseUrl: string; workflow: Record<string, unknown>; inputs: ComfyInputs; fps?: number; sizes: string[]; outputNode?: string; pollMs: number }
   | { type: "openai-speech"; baseUrl: string; model: string; voices: string[]; format: "wav" | "flac"; apiKey?: string; apiKeyEnv: string }
+  /** A program of the provider's own, run once a job with no shell. The job is a JSON file; the results are the files it writes. */
+  | { type: "command"; command: string; args: string[]; cwd?: string; env: Record<string, string>; passEnv: string[]; voices: string[]; sizes: string[] }
   /** A server with OpenAI's `POST /images/generations` that answers with base64 images. */
   | { type: "openai-images"; baseUrl: string; model: string; sizes: string[]; sendResponseFormat: boolean; apiKey?: string; apiKeyEnv: string };
 
@@ -76,6 +78,11 @@ export interface ComfyInputs {
 const COMFY_INPUT_NAMES = ["prompt", "seed", "count", "width", "height", "frames"] as const;
 /** The workflow file is read whole and sent with every job. */
 const MAX_WORKFLOW_BYTES = 1024 * 1024;
+
+/** A full path on POSIX or Windows: a program is never looked up on PATH, and never relative to where the kit was started. */
+const isFullPath = (value: string) => /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(value) && !value.includes("\0");
+/** Names the kit reads its own secrets and settings from: never handed to a program. */
+const KIT_ENV = /^(RAP_.*|SOLANA_RPC_URL|UPSTREAM_API_KEY|MEDIA_API_KEY|PORT)$/i;
 
 export const DEFAULT_MEDIA_DIR = ".rap-provider/media";
 const MB = 1024 * 1024;
@@ -255,7 +262,44 @@ export function parseMediaConfig(raw: unknown, context: MediaParseContext, error
       const pollSeconds = a.pollSeconds === undefined ? 1 : Number(a.pollSeconds);
       if (!(pollSeconds >= 0.2 && pollSeconds <= 30)) errors.push("media.adapter.pollSeconds: must be from 0.2 to 30");
       if (isRecord(workflow) && inputs.prompt) adapter = { type, baseUrl, workflow, inputs: inputs as ComfyInputs, ...(fps !== undefined ? { fps } : {}), sizes, ...(outputNode !== undefined ? { outputNode } : {}), pollMs: Math.round(pollSeconds * 1_000) };
-    } else errors.push('media.adapter.type: must be "openai-speech", "openai-images", "comfyui" or "mock"');
+    } else if (type === "command") {
+      known("media.adapter", a, ["type", "command", "args", "cwd", "env", "passEnv", "voices", "sizes"]);
+      const command = typeof a.command === "string" ? a.command : "";
+      if (!isFullPath(command)) errors.push('media.adapter.command: must be the full path of the program to run, such as "/usr/bin/python3" or "C:\\\\Python312\\\\python.exe". It is run directly, with no shell');
+      else if (/\.(bat|cmd)$/i.test(command)) errors.push("media.adapter.command: a .bat or .cmd file needs a shell, which the kit never uses. Name the program itself (python.exe, node.exe) and put the script in args");
+      const args: string[] = [];
+      if (a.args !== undefined && (!Array.isArray(a.args) || a.args.length > 64)) errors.push("media.adapter.args: must be a list of up to 64 arguments");
+      else for (const arg of (a.args as unknown[] | undefined) ?? []) {
+        if (typeof arg !== "string" || arg.length > 2_000 || arg.includes("\0")) errors.push("media.adapter.args: each argument must be text of at most 2000 characters");
+        else {
+          const unknownSlot = arg.replaceAll("{job}", "").replaceAll("{out}", "").match(/\{[A-Za-z_]+\}/);
+          if (unknownSlot) errors.push(`media.adapter.args: ${unknownSlot[0]} is not a placeholder. Only {job} (the job's JSON file) and {out} (the folder for results) are filled in; the prompt is never put on the command line, your program reads it from the job file`);
+          else args.push(arg);
+        }
+      }
+      const cwd = a.cwd === undefined ? undefined : typeof a.cwd === "string" ? a.cwd : "";
+      if (cwd !== undefined && !isFullPath(cwd)) errors.push("media.adapter.cwd: must be the full path of the folder to run the program in");
+      const envNames = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+      const env: Record<string, string> = {};
+      if (a.env !== undefined && (!isRecord(a.env) || Object.keys(a.env).length > 64)) errors.push("media.adapter.env: must be an object of up to 64 names and values");
+      else for (const [name, value] of Object.entries((a.env as Record<string, unknown> | undefined) ?? {})) {
+        if (!envNames.test(name) || typeof value !== "string" || value.length > 4_000 || value.includes("\0")) errors.push(`media.adapter.env.${name}: must be a variable name with a text value`);
+        else if (KIT_ENV.test(name)) errors.push(`media.adapter.env.${name}: a name the kit itself uses; pick another`);
+        else env[name] = value;
+      }
+      const passEnv: string[] = [];
+      if (a.passEnv !== undefined && (!Array.isArray(a.passEnv) || a.passEnv.length > 64)) errors.push("media.adapter.passEnv: must be a list of up to 64 environment variable names");
+      else for (const name of (a.passEnv as unknown[] | undefined) ?? []) {
+        if (typeof name !== "string" || !envNames.test(name)) errors.push("media.adapter.passEnv: each entry must be the name of an environment variable");
+        else if (KIT_ENV.test(name)) errors.push(`media.adapter.passEnv: ${name} holds the kit's own settings or keys and is never handed to a program`);
+        else if (!passEnv.includes(name)) passEnv.push(name);
+      }
+      const voices = a.voices === undefined ? [] : strings("media.adapter.voices", a.voices, /^[A-Za-z0-9_.+-]{1,64}$/);
+      if (a.voices !== undefined && kind !== "speech" && MEDIA_KINDS.includes(kind)) errors.push("media.adapter.voices: only for a speech provider");
+      const sizes = a.sizes === undefined ? [] : strings("media.adapter.sizes", a.sizes, /^[1-9]\d{1,3}x[1-9]\d{1,3}$/);
+      if (a.sizes !== undefined && kind !== "image" && MEDIA_KINDS.includes(kind)) errors.push("media.adapter.sizes: only for an image provider");
+      adapter = { type, command, args, ...(cwd !== undefined ? { cwd } : {}), env, passEnv, voices, sizes };
+    } else errors.push('media.adapter.type: must be "openai-speech", "openai-images", "comfyui", "command" or "mock"');
   }
 
   if (errors.length > before || !adapter) return undefined;
