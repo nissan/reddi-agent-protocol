@@ -1,7 +1,8 @@
 /**
- * The standard clients, each used the way its own documentation shows, with
- * nothing from Reddi Agent Protocol registered. A row is one client with one
- * way of paying.
+ * The standard clients, each used the way its own documentation shows. A row
+ * is one client with one way of paying. Every row but the last has nothing
+ * from Reddi Agent Protocol registered; the last is the standard x402 client
+ * with RAP's escrow scheme plugged in (#1428).
  */
 // First, so the recording fetch is in place before any client module loads.
 import "./record.js";
@@ -13,6 +14,7 @@ import { wrapFetchWithPayment } from "@x402/fetch";
 import { ExactSvmScheme } from "@x402/svm/exact/client";
 import { UptoSvmScheme } from "@x402/svm/upto/client";
 import { ExactSvmSchemeV1 } from "@x402/svm/v1";
+import { rapEscrowScheme, type RapEscrowSchemeOptions } from "@redditech/x402-solana";
 
 export interface ClientContext {
   signer: KeyPairSigner;
@@ -20,6 +22,8 @@ export interface ClientContext {
   rpcUrl: string;
   /** "devnet" or "localnet", for clients that pin a cluster. */
   cluster: "devnet" | "localnet";
+  /** The wallet, connection and limit for RAP's escrow scheme. Without it the RAP row cannot pay. */
+  rap?: Pick<RapEscrowSchemeOptions, "connection" | "signer" | "maxLockBaseUnits">;
 }
 
 export interface ClientRow {
@@ -44,6 +48,9 @@ const payKit = (accept: "x402" | "mpp") => async (context: ClientContext) => {
   return (input: string, init: RequestInit) => client.fetch(input, init);
 };
 
+/** The one row that has something from RAP registered: its escrow scheme, in the standard x402 client. */
+export const RAP_SCHEME_ROW = "x402-fetch-rap-escrow";
+
 export const CLIENT_ROWS: ClientRow[] = [
   {
     id: "x402-fetch-exact",
@@ -67,6 +74,15 @@ export const CLIENT_ROWS: ClientRow[] = [
   },
   { id: "pay-kit-x402", client: "@solana/pay-kit client", pays: "x402 (the version the provider asks in)", build: payKit("x402") },
   { id: "pay-kit-mpp", client: "@solana/pay-kit client", pays: "MPP charge", build: payKit("mpp") },
+  {
+    id: RAP_SCHEME_ROW,
+    client: "@x402/fetch + RAP escrow scheme (@redditech/x402-solana)",
+    pays: "x402 version 2, rap-escrow",
+    build: x402((client, { rap }) => {
+      if (!rap) throw new Error("this run has no wallet for RAP's escrow scheme");
+      client.register("solana:*", rapEscrowScheme(rap));
+    }),
+  },
 ];
 
 /** Rows that need a machine this harness does not run on. They are recorded by hand. */
