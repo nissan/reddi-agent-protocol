@@ -217,3 +217,27 @@ test("init --media writes a speech, image or video provider's config that parses
   assert.equal(await runCli(["init", "--media", "music", "--config", join(mkdtempSync(join(tmpdir(), "rap-cli-")), "provider.json")], bad.io), 1);
   assert.match(bad.err[0], /--media must be speech, image or video/);
 });
+
+test("a System One provider's model line comes from one unpaid test decision", async () => {
+  const systemOne = { upstream: { provider: "systemone", baseUrl: "http://127.0.0.1:11434/v1", model: "clef-flash" }, decision: { answers: "boolean", question: "Is this safe to act on?" }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true } };
+  const sent: { url: string; body: { model: string; questions: Record<string, { type: string }> } }[] = [];
+  const answering = (status: number, body: unknown) => async (url: string, init?: { body?: string }) => { sent.push({ url, body: init?.body ? JSON.parse(init.body) : undefined }); return { ok: status === 200, status, json: async () => body }; };
+  const run = (fetchImpl: unknown) => runDoctor({ config: config(systemOne as never), chain: fakeChain(null), key, fetchImpl: fetchImpl as never, canWrite: () => true });
+  const good = await run(answering(200, { model: "clef-flash:9b", answers: { decision: { type: "noul", noul: 0.93 } } }));
+  const line = good.checks.find((c) => c.name === "Model")!;
+  assert.equal(line.status, "pass", line.detail);
+  assert.match(line.detail, /clef-flash answered a test decision in \d+ ms, with probabilities/);
+  const asked = sent.find((r) => r.url.endsWith("/systemone"))!;
+  assert.equal(asked.url, "http://127.0.0.1:11434/v1/systemone");
+  assert.deepEqual([asked.body.model, asked.body.questions.decision.type], ["clef-flash", "noul"]);
+  assert.equal(good.checks.some((c) => c.name === "Cold start"), false, "no chat request is sent to a decision model");
+  // A chat model at that address answers something else: a failure that says what was expected.
+  const wrongShape = (await run(answering(200, { answers: { decision: { type: "noul", noul: "yes" } } }))).checks.find((c) => c.name === "Model")!;
+  assert.equal(wrongShape.status, "fail");
+  assert.match(wrongShape.detail, /not with a probability from 0 to 1/);
+  const missing = (await run(answering(404, {}))).checks.find((c) => c.name === "Model")!;
+  assert.equal(missing.status, "fail");
+  assert.match(missing.fix!, /new enough to serve \/v1\/systemone/);
+  const down = (await run(async () => { throw new Error("ECONNREFUSED"); })).checks.find((c) => c.name === "Model")!;
+  assert.match(down.detail, /could not be reached/);
+});

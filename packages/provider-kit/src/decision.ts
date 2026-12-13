@@ -19,6 +19,11 @@ export const DECISION_TOKENS_PER_UNIT = 1_000;
 export const DEFAULT_DECISION_MAX_INPUT_CHARS = 2_000;
 export const DEFAULT_DECISION_MODEL_TOKENS = 64;
 const MAX_LABELS = 32;
+/** A System One choice question takes at most this many options. */
+const MAX_SYSTEM_ONE_LABELS = 26;
+const MAX_QUESTION_CHARS = 500;
+const MAX_DESCRIPTION_CHARS = 300;
+export const DEFAULT_DECISION_THRESHOLD = 0.5;
 const MAX_SCHEMA_BYTES = 4_096;
 const MAX_SCHEMA_DEPTH = 8;
 
@@ -40,6 +45,29 @@ export interface DecisionConfig {
   maxModelTokens: number;
   /** What the provider says a decision usually takes, in milliseconds. Stated, not measured by the kit. */
   typicalLatencyMs?: number;
+  /**
+   * Set when the model is a System One decision model (`upstream.provider:
+   * "systemone"`): the question it is asked about every input, what each
+   * answer means, and for a yes or no the probability from which the answer
+   * is `true`. Such a model returns probabilities, and every paid answer
+   * carries them.
+   */
+  systemOne?: SystemOneDecision;
+}
+
+export interface SystemOneDecision {
+  question: string;
+  /** What each label means (labels), or what `true` and `false` mean (yes or no). A label with none is described by its own name. */
+  descriptions: Record<string, string>;
+  /** Yes or no only: the answer is `true` when the model's probability of true is at or above this. */
+  threshold?: number;
+}
+
+/** One typed question, as a `/v1/systemone` server takes it. */
+export interface SystemOneQuestion {
+  type: "choice" | "noul";
+  instructions: string;
+  criteria: Record<string, string>;
 }
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -113,7 +141,8 @@ const answerObject = (answer: Record<string, unknown>): Record<string, unknown> 
  * labels (`["spam", "not_spam"]`), `"boolean"`, a number range
  * (`{ "min": 0, "max": 1 }`) or `{ "schema": <JSON Schema of an object> }`.
  */
-export function parseDecisionConfig(raw: unknown, errors: string[]): DecisionConfig | undefined {
+export function parseDecisionConfig(raw: unknown, errors: string[], options: { systemOne?: boolean } = {}): DecisionConfig | undefined {
+  const systemOne = options.systemOne === true;
   if (!isRecord(raw)) {
     errors.push("decision: must be an object");
     return undefined;
@@ -165,9 +194,128 @@ export function parseDecisionConfig(raw: unknown, errors: string[]): DecisionCon
   const maxModelTokens = whole("maxModelTokens", raw.maxModelTokens, DEFAULT_DECISION_MODEL_TOKENS, 1, 4_096);
   const typicalLatencyMs = whole("typicalLatencyMs", raw.typicalLatencyMs, undefined, 1, 600_000);
   if (raw.constrained !== undefined && typeof raw.constrained !== "boolean") errors.push("decision.constrained: must be true or false");
-  for (const key of Object.keys(raw)) if (!["answers", "maxInputChars", "maxModelTokens", "typicalLatencyMs", "constrained"].includes(key)) errors.push(`decision.${key}: not a setting`);
+  for (const key of Object.keys(raw)) if (!["answers", "maxInputChars", "maxModelTokens", "typicalLatencyMs", "constrained", "question", "descriptions", "threshold"].includes(key)) errors.push(`decision.${key}: not a setting`);
+  let asked: SystemOneDecision | undefined;
+  if (!systemOne) {
+    for (const key of ["question", "descriptions", "threshold"]) if (raw[key] !== undefined) errors.push(`decision.${key}: only for a System One model (upstream.provider "systemone"); put a chat model's instructions in systemPrompt`);
+  } else {
+    // A System One model is asked a typed question and answers in one pass: there is no text to constrain or cut short.
+    for (const key of ["constrained", "maxModelTokens"]) if (raw[key] !== undefined) errors.push(`decision.${key}: not for a System One model, which has no text output to limit`);
+    if (answers && answers.kind !== "labels" && answers.kind !== "boolean") errors.push('decision.answers: a System One model answers with one of a list of labels, or "boolean"');
+    if (answers?.kind === "labels" && answers.labels.length > MAX_SYSTEM_ONE_LABELS) errors.push(`decision.answers: a System One model chooses from at most ${MAX_SYSTEM_ONE_LABELS} labels`);
+    const question = typeof raw.question === "string" ? raw.question.trim() : "";
+    if (!question || question.length > MAX_QUESTION_CHARS) errors.push(`decision.question: say what the model is asked about every input, in at most ${MAX_QUESTION_CHARS} characters (for example "Which specialist should take this request?")`);
+    const names = answers?.kind === "labels" ? answers.labels : ["true", "false"];
+    const descriptions: Record<string, string> = {};
+    if (raw.descriptions !== undefined && !isRecord(raw.descriptions)) errors.push("decision.descriptions: must be an object of answer to what it means");
+    else for (const [key, value] of Object.entries(raw.descriptions ?? {})) {
+      if (!names.includes(key)) errors.push(`decision.descriptions.${key}: not one of this provider's answers (${names.join(", ")})`);
+      else if (typeof value !== "string" || !value.trim() || value.trim().length > MAX_DESCRIPTION_CHARS) errors.push(`decision.descriptions.${key}: say what the answer means, in at most ${MAX_DESCRIPTION_CHARS} characters`);
+      else descriptions[key] = value.trim();
+    }
+    let threshold: number | undefined;
+    if (answers?.kind === "boolean") {
+      threshold = raw.threshold === undefined ? DEFAULT_DECISION_THRESHOLD : typeof raw.threshold === "number" ? raw.threshold : NaN;
+      if (!(threshold > 0 && threshold <= 1)) errors.push("decision.threshold: the probability from which the answer is true, above 0 and at most 1 (default 0.5)");
+    } else if (raw.threshold !== undefined) errors.push('decision.threshold: only for "boolean" answers; a choice is the label the model picks');
+    if (errors.length === before && answers) {
+      asked = { question, descriptions, ...(threshold !== undefined ? { threshold } : {}) };
+      answerSchema = systemOneAnswerSchema(answers, asked);
+    }
+  }
   if (errors.length > before || !answers || !answerSchema || maxInputChars === undefined || maxModelTokens === undefined) return undefined;
-  return { answers, answerSchema, maxInputChars, constrained: raw.constrained !== false, maxModelTokens, ...(typicalLatencyMs !== undefined ? { typicalLatencyMs } : {}) };
+  return { answers, answerSchema, maxInputChars, constrained: !systemOne && raw.constrained !== false, maxModelTokens, ...(typicalLatencyMs !== undefined ? { typicalLatencyMs } : {}), ...(asked ? { systemOne: asked } : {}) };
+}
+
+const probability = (description: string): Record<string, unknown> => ({ type: "number", minimum: 0, maximum: 1, description });
+
+/**
+ * The shape of a System One provider's paid answer: the answer and the
+ * probabilities it came from. The question and the threshold rule are written
+ * into the schema, so the ADL that carries it states them.
+ */
+function systemOneAnswerSchema(answers: DecisionAnswers, asked: SystemOneDecision): Record<string, unknown> {
+  if (answers.kind === "labels") {
+    return {
+      type: "object",
+      additionalProperties: false,
+      required: ["answer", "confidence", "probabilities"],
+      properties: {
+        answer: { enum: answers.labels, description: `The model's choice. Question: ${asked.question}` },
+        confidence: probability("The model's probability for the answer it chose. Reported by the model, not checked."),
+        probabilities: {
+          type: "object",
+          additionalProperties: false,
+          required: answers.labels,
+          description: "The model's probability for each answer.",
+          properties: Object.fromEntries(answers.labels.map((label) => [label, probability(asked.descriptions[label] ?? label)])),
+        },
+      },
+    };
+  }
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["answer", "probability"],
+    properties: {
+      answer: { type: "boolean", description: `true when probability is at or above ${asked.threshold}, otherwise false. Question: ${asked.question}` },
+      probability: probability("The model's probability that the answer is true. Reported by the model, not checked."),
+    },
+  };
+}
+
+/** The question a System One model is asked about every input. */
+export function systemOneQuestion(decision: DecisionConfig): SystemOneQuestion {
+  const asked = decision.systemOne!;
+  const a = decision.answers;
+  if (a.kind === "labels") return { type: "choice", instructions: asked.question, criteria: Object.fromEntries(a.labels.map((label) => [label, asked.descriptions[label] ?? label])) };
+  return { type: "noul", instructions: asked.question, criteria: { false: asked.descriptions.false ?? "No", true: asked.descriptions.true ?? "Yes" } };
+}
+
+/** The buyer's input as one text: what a System One model decides on. */
+export function decisionState(messages: readonly UpstreamMessage[]): string {
+  return messages.map((m) => m.content).join("\n\n");
+}
+
+const isProbability = (value: unknown): value is number => typeof value === "number" && value >= 0 && value <= 1;
+
+/**
+ * Reads a System One model's answer to the provider's question. A choice
+ * must be a declared label with a probability from 0 to 1 for every label; a
+ * yes or no must be a probability from 0 to 1, and the answer is `true` from
+ * the provider's threshold up. Anything else is not an answer.
+ */
+export function readSystemOneAnswer(decision: DecisionConfig, answer: unknown): { ok: true; answer: Json; text: string; detail: Record<string, Json> } | { ok: false } {
+  const a = decision.answers;
+  if (!isRecord(answer) || !decision.systemOne) return { ok: false };
+  let body: Record<string, Json>;
+  if (a.kind === "labels") {
+    const choice = answer.choice;
+    const given = answer.probabilities;
+    if (typeof choice !== "string" || !a.labels.includes(choice) || !isRecord(given)) return { ok: false };
+    const probabilities: Record<string, number> = {};
+    for (const label of a.labels) {
+      const p = given[label];
+      if (!isProbability(p)) return { ok: false };
+      probabilities[label] = p;
+    }
+    const confidence = answer.confidence === undefined ? probabilities[choice] : answer.confidence;
+    if (!isProbability(confidence)) return { ok: false };
+    body = { answer: choice, confidence, probabilities };
+  } else if (a.kind === "boolean") {
+    const p = answer.noul;
+    if (!isProbability(p)) return { ok: false };
+    body = { answer: p >= decision.systemOne.threshold!, probability: p };
+  } else return { ok: false };
+  const { answer: decided, ...detail } = body;
+  return { ok: true, answer: decided, text: JSON.stringify(body), detail };
+}
+
+/** A System One answer for trying the payment flow without a model: the first label for certain, or a probability of 0. */
+export function mockSystemOneAnswer(question: SystemOneQuestion): Record<string, unknown> {
+  if (question.type === "noul") return { type: "noul", noul: 0 };
+  const labels = Object.keys(question.criteria);
+  return { type: "choice", choice: labels[0], probabilities: Object.fromEntries(labels.map((label, i) => [label, i === 0 ? 1 : 0])), confidence: 1 };
 }
 
 /**
@@ -307,6 +455,17 @@ export function decisionMetadata(decision: DecisionConfig, pricePerDecision: str
     settlement: "budget",
     ...(decision.typicalLatencyMs !== undefined ? { typicalLatencyMs: decision.typicalLatencyMs } : {}),
     ...(decisionsPerMinute !== undefined ? { decisionsPerMinute } : {}),
+    ...(decision.systemOne
+      ? {
+          systemOne: {
+            question: decision.systemOne.question,
+            descriptions: decision.systemOne.descriptions,
+            returns: a.kind === "labels" ? "a probability for each label, and the confidence of the chosen one" : "the probability that the answer is true",
+            ...(decision.systemOne.threshold !== undefined ? { threshold: decision.systemOne.threshold, rule: `answer is true when probability is at or above ${decision.systemOne.threshold}` } : {}),
+            calibration: "Probabilities are the model's own. The provider does not promise they are calibrated.",
+          },
+        }
+      : {}),
     note: "The provider promises the shape of an answer, not that an answer is correct.",
   };
 }

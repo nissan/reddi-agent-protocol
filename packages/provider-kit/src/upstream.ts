@@ -4,7 +4,7 @@
  * Claude through the Anthropic API.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { mockDecision } from "./decision.js";
+import { mockDecision, mockSystemOneAnswer, type SystemOneQuestion } from "./decision.js";
 
 export interface UpstreamMessage {
   role: string;
@@ -36,9 +36,24 @@ export interface UpstreamRequest {
   response_format?: Record<string, unknown>;
 }
 
+/** One input and the one typed question a System One decision model is asked about it. */
+export interface DecideRequest {
+  model: string;
+  /** The buyer's input. */
+  state: string;
+  question: SystemOneQuestion;
+}
+
 export interface Upstream {
   /** Resolves with the upstream's JSON answer. Rejects when there is no usable answer. */
   createChatCompletion(request: UpstreamRequest): Promise<Record<string, unknown>>;
+  /**
+   * A System One decision model: resolves with its answer to the question
+   * (`{ type, choice, probabilities, confidence }` or `{ type, noul }`), as
+   * the server sent it. The handler checks it. Rejects when the server did
+   * not answer.
+   */
+  decide?(request: DecideRequest): Promise<{ model?: string; answer: unknown }>;
   /**
    * True for a call that does no model work (a media job's status or collect).
    * Such a Budget call is not turned away by `capacity.busyCheck`: the GPU is
@@ -124,9 +139,54 @@ export function createOpenAiCompatibleUpstream(options: { baseUrl: string; apiKe
   };
 }
 
+/** The name the kit gives its one question in a `/v1/systemone` request. */
+const SYSTEM_ONE_QUESTION = "decision";
+
+/**
+ * A System One decision model behind a `/v1/systemone` server (Ollama and LM
+ * Studio serve it; `examples/systemone-gliner` serves it for an encoder
+ * classifier). The model reads the input and answers one typed question with
+ * probabilities, in one pass. It does not chat.
+ */
+export function createSystemOneUpstream(options: { baseUrl: string; apiKey?: string; timeoutMs?: number; fetchImpl?: FetchLike }): Upstream {
+  const fetchImpl = options.fetchImpl ?? (fetch as unknown as FetchLike);
+  return {
+    async createChatCompletion() {
+      throw new UpstreamError("a System One model answers decisions only");
+    },
+    async decide(request) {
+      let response: Awaited<ReturnType<FetchLike>>;
+      try {
+        response = await fetchImpl(`${options.baseUrl}/systemone`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}) },
+          body: JSON.stringify({ model: request.model, state: request.state, questions: { [SYSTEM_ONE_QUESTION]: request.question } }),
+          signal: AbortSignal.timeout(options.timeoutMs ?? 120_000),
+        });
+      } catch {
+        // The cause is not passed on: it can carry the request, key included.
+        throw new UpstreamError("the model could not be reached");
+      }
+      if (!response.ok) throw new UpstreamError(`the model answered with status ${response.status}`, response.status);
+      let body: unknown;
+      try {
+        body = await response.json();
+      } catch {
+        throw new UpstreamError("the model's answer was not JSON");
+      }
+      const record = body && typeof body === "object" ? (body as { model?: unknown; answers?: unknown }) : {};
+      const answers = record.answers && typeof record.answers === "object" ? (record.answers as Record<string, unknown>) : {};
+      return { ...(typeof record.model === "string" ? { model: record.model } : {}), answer: answers[SYSTEM_ONE_QUESTION] };
+    },
+  };
+}
+
 /** A canned answer with a usage report, for trying the payment flow without a model. */
 export function createMockUpstream(): Upstream {
   return {
+    async decide(request) {
+      return { model: request.model, answer: mockSystemOneAnswer(request.question) };
+    },
     async createChatCompletion(request) {
       const last = [...request.messages].reverse().find((m) => m.role === "user")?.content ?? "";
       // A decision call gets a valid answer (the first label, false, the range's low end), so the whole flow can be tried.

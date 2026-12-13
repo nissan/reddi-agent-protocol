@@ -60,6 +60,8 @@ export interface DecisionTerms {
   maxInputChars: number;
   typicalLatencyMs?: number;
   decisionsPerMinute?: number;
+  /** A System One model's question, when the provider states one. */
+  question?: string;
 }
 
 /** Reads the `decision` block of a provider's offer. Undefined when there is none or it is malformed. */
@@ -81,11 +83,17 @@ export function readDecisionTerms(value: unknown): DecisionTerms | undefined {
   const whole = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
   const typicalLatencyMs = whole(d.typicalLatencyMs);
   const decisionsPerMinute = whole(d.decisionsPerMinute);
-  return { pricePerDecision: d.pricePerDecision, currency: d.currency, answers, labels, maxInputChars, ...(typicalLatencyMs ? { typicalLatencyMs } : {}), ...(decisionsPerMinute ? { decisionsPerMinute } : {}) };
+  const asked = record(d.systemOne)?.question;
+  const question = typeof asked === "string" && asked.trim() ? asked.trim().slice(0, 500) : undefined;
+  return { pricePerDecision: d.pricePerDecision, currency: d.currency, answers, labels, maxInputChars, ...(typicalLatencyMs ? { typicalLatencyMs } : {}), ...(decisionsPerMinute ? { decisionsPerMinute } : {}), ...(question ? { question } : {}) };
 }
 
-/** The decision in a paid answer: the checked answer as text, and how many times the model was asked. */
-export function readDecisionAnswer(answer: unknown): { answer: string; attempts: number; latencyMs?: number } | undefined {
+/**
+ * The decision in a paid answer: the checked answer as text, how many times
+ * the model was asked, and, from a System One model, the probabilities the
+ * answer came from as a short line (highest first).
+ */
+export function readDecisionAnswer(answer: unknown): { answer: string; attempts: number; latencyMs?: number; odds?: string } | undefined {
   const record = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
   const d = record(record(answer).reddi).decision;
   if (!d || typeof d !== "object" || !("answer" in d)) return undefined;
@@ -94,7 +102,15 @@ export function readDecisionAnswer(answer: unknown): { answer: string; attempts:
   if (typeof text !== "string") return undefined;
   const attempts = record(d).attempts;
   const latencyMs = record(d).latencyMs;
-  return { answer: text.slice(0, 2_000), attempts: typeof attempts === "number" ? attempts : 1, ...(typeof latencyMs === "number" && latencyMs >= 0 ? { latencyMs: Math.round(latencyMs) } : {}) };
+  const isP = (v: unknown): v is number => typeof v === "number" && v >= 0 && v <= 1;
+  const percent = (p: number) => `${Math.round(p * 1000) / 10}%`;
+  const each = Object.entries(record(record(d).probabilities)).filter((entry): entry is [string, number] => isP(entry[1])).sort((a, b) => b[1] - a[1]).slice(0, 26);
+  const p = record(d).probability;
+  const threshold = record(d).threshold;
+  const odds = each.length > 0 ? each.map(([label, v]) => `${label.slice(0, 64)} ${percent(v)}`).join(" · ")
+    : isP(p) ? `probability of true ${percent(p)}${isP(threshold) ? ` (true from ${percent(threshold)})` : ""}`
+    : undefined;
+  return { answer: text.slice(0, 2_000), attempts: typeof attempts === "number" ? attempts : 1, ...(typeof latencyMs === "number" && latencyMs >= 0 ? { latencyMs: Math.round(latencyMs) } : {}), ...(odds ? { odds } : {}) };
 }
 
 /** Reads a provider's unpaid `402` and says, in plain words, why it cannot be used here. */

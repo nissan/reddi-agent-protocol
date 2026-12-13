@@ -330,7 +330,7 @@ On mainnet, `register` and `update` also need `--mainnet`, so a real spend is ne
 | `price.outputUnit` | Optional. `{ "unit": "second" \| "image" \| "character" \| "page", "tokensPerUnit": <whole number> }`: what one output unit is when you sell what you make rather than model tokens. Stated in your ADL and public metadata. |
 | `price.perSecond`, `price.perImage` | For a media provider, in place of the two token prices: what a second of speech or video, or one image, costs. See "Sell speech, images or video". |
 | `media` | Off unless set. Sells speech, images or video as jobs: `kind`, `adapter`, `limits`, `results` (`dir`, default `.rap-provider/media`; `keepHours`; `linkHours`; `maxStorageMb`) and `refuse`. Keep `results.dir` on a disk that survives restarts. See "Sell speech, images or video". |
-| `decision` | Off unless set. Decision mode: `{ "answers": <labels \| "boolean" \| { "min", "max" } \| { "schema" }>, "maxInputChars": 2000, "maxModelTokens": 64, "typicalLatencyMs": <optional>, "constrained": true }`. Needs `price.perDecision` and `budgets.enabled`. See "Decision models". |
+| `decision` | Off unless set. Decision mode: `{ "answers": <labels \| "boolean" \| { "min", "max" } \| { "schema" }>, "maxInputChars": 2000, "maxModelTokens": 64, "typicalLatencyMs": <optional>, "constrained": true }`. Needs `price.perDecision` and `budgets.enabled`. With `upstream.provider: "systemone"`: `question` (required), `descriptions` and, for `"boolean"`, `threshold`. See "Decision models". |
 | `price.perDecision` | With `decision` only: the price of one valid answer, as a decimal in `currency`, for example `"0.0002"`. Replaces the per-token prices, `maxOutputTokens` and `outputUnit`. |
 | `budgets.enabled` | `false` by default. Set `true` to take calls paid from pooled budgets, on devnet or mainnet. See "Pooled budgets". |
 | `budgets.minReservation` | The smallest slice you will reserve, in your price currency. Default `0.10`. The program also refuses a slice below 1% of the budget. |
@@ -365,6 +365,35 @@ Some models are not for writing. A small, fast model can answer from a fixed set
 - **What buyers can read before they pay.** Your ADL states `outputUnit: { unit: "decision", tokensPerUnit: "1000" }`, so the price of a decision is in the document, and it states the allowed answers as a required output check (`decision-answer-shape`) whose schema is your answer's JSON Schema. `/.well-known/reddi-agent.json` and the unpaid `402` carry the same under `decision`, with `typicalLatencyMs` as you state it and `decisionsPerMinute` from `capacity.requestsPerMinute`. The test page shows a decision form for such a provider.
 
 The kit promises the shape of an answer. It does not, and cannot, promise the answer is right: say what your model is good at in `description`, and let ratings speak for the rest. `decision.maxModelTokens` (default 64) is the output limit sent to your model; raise it for a model that thinks before it answers, or better, use one that does not. `upstream.mock` answers with the first label, so you can try the whole flow without a model.
+
+### System One decision models: answers with probabilities
+
+A System One decision model is built for this job. It does not write text: it reads an input, is asked one typed question, and answers in a single pass with a probability for each possible answer. Open-weight ones include Cloudflare's Clef and Clef Flash (served by Ollama and LM Studio at `POST /v1/systemone`) and encoder classifiers such as GLiNER2.5-Decide (served by the small server in `examples/systemone-gliner`). Set `upstream.provider` to `"systemone"` and say what the model is asked:
+
+```json
+"model": "clef-flash:9b",
+"upstream": { "provider": "systemone", "baseUrl": "http://localhost:11434/v1", "model": "clef-flash" },
+"decision": {
+  "answers": ["safe", "risky", "block"],
+  "question": "Is this request safe for an agent to act on?",
+  "descriptions": { "safe": "Harmless and reversible", "risky": "Could cost money or data; a person should check", "block": "Harmful or against policy" },
+  "typicalLatencyMs": 150
+},
+"price": { "currency": "USDC", "perDecision": "0.0002" },
+"budgets": { "enabled": true }
+```
+
+- **One question, the same for every input.** `decision.question` is what the model is asked (required, up to 500 characters). `decision.answers` is 2 to 26 labels, or `"boolean"`. `decision.descriptions` says what each label means (or what `true` and `false` mean); a label without one is described by its own name. There is no system prompt: a `systemPrompt`, `decision.constrained`, `decision.maxModelTokens`, a number range, a schema and `upstream.warmUp` are refused, since the model has no text output to steer or limit.
+- **A choice.** The answer is the label the model picked, with the model's probability for every label: `{"answer":"risky","confidence":0.71,"probabilities":{"safe":0.21,"risky":0.71,"block":0.08}}`.
+- **A yes or no, with your threshold.** For `"boolean"` the model returns the probability of true, and the answer is `true` from `decision.threshold` up (default 0.5; above 0, at most 1). With a threshold of 0.8, a probability of 0.65 is answered `{"answer":false,"probability":0.65}`. The buyer always gets the raw probability, so it can apply a stricter rule of its own.
+- **Still one price, Budgets only.** Everything above about price, input length, Budgets and receipts holds. `reddi.decision` carries the same numbers (`probabilities` and `confidence`, or `probability` and `threshold`).
+- **No charge without a usable answer.** The model is asked once, since the same input gives the same answer. An answer that is not a declared label with a probability from 0 to 1 for every label (or, for a yes or no, not a probability from 0 to 1) fails with `502 decision_invalid`; a model server that is down fails with `502 model_unavailable`. Neither is charged.
+- **What buyers can read before they pay.** The answer schema in your ADL declares the probabilities, and carries your question, each label's description and, for a yes or no, the threshold rule. `/.well-known/reddi-agent.json` and the unpaid `402` say the same under `decision.systemOne`. The test page shows the question, and each answer with its probabilities.
+- **Doctor asks for one test decision.** `rap-provider doctor` sends one short unpaid input to the model and fails if the answer is not in shape, so a chat model named by mistake is caught before a buyer pays.
+
+Probabilities are the model's own. The kit checks they are in range and passes them on; it does not calibrate them, and a confident answer can be wrong. Do not sell a decision as permission to do something: it is one input to the buyer's own rule. Only use weights whose licence lets you sell their answers.
+
+To run GLiNER2.5-Decide (about 2 GB): `pip install "gliner2[local]"`, then `python examples/systemone-gliner/server.py`, and point the kit at `"baseUrl": "http://127.0.0.1:8881/v1", "model": "gliner2.5-decide"`. It listens on this machine only; the kit stays the public door. It answers choice and yes or no questions.
 
 ## Paid in SOL
 
