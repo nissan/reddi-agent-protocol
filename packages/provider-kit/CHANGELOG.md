@@ -12,6 +12,12 @@ All notable changes to this package are documented here. Dates are AEST.
 - `rap-provider start` and `doctor` state a media provider's price as it was set ("0.02 USDC a second", "0.015 USDC an image"), not per million milliseconds or images.
 - Test page: try a speech, image or video provider from your wallet (#1419). For a provider with a `media` section, `rap-provider test-page` shows a job form in place of the chat box, runs start, status and collect from the practice Budget, and plays or shows the result after checking each file's size and SHA-256 against the provider's signed answer. A file that does not match is flagged and the result is not marked verified. The page's content policy now lets it show and play results it holds in memory (`blob:`), and still loads nothing from other sites.
 
+## Unreleased
+
+### Fixed
+
+- `examples/budget-call.mjs` works against a provider in decision mode: it reads the currency from the 402's `decision` terms, sends `{ "input": ... }` and prints each answer with its time and cost. It used to stop on the missing `metered` block.
+
 ## 0.8.0 — 2026-12-11
 
 ### Added
