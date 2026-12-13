@@ -96,6 +96,9 @@ test("a plain price per second or per image becomes the per-token price the kit 
   assert.equal(image.terms.price.outputPerMillion, "15000");
   assert.equal(image.terms.maxOutputTokens, 3);
   assert.deepEqual(image.outputUnit, { unit: "image", tokensPerUnit: "1" });
+  // A video job's worst case allows 2% encoder padding, so the most a call may ask covers it for the longest job.
+  const video = config(mediaFile("video", { limits: { maxSeconds: 3 } }));
+  assert.equal(video.terms.maxOutputTokens, 3_060);
 
   // The listing, the ADL and the public metadata state the unit and how to run a job.
   const adl = providerAdl(speech) as { payment: { intents: Array<{ price: Record<string, unknown> }> } } & Record<string, unknown>;
@@ -661,6 +664,17 @@ test("S12 doctor: a media provider is proved with one unpaid test job and its si
   const broken = await run(200, { tryJob: async () => ({ ok: false, detail: "the media model could not be reached" }) });
   assert.equal(find(broken, "Media test job")!.status, "fail");
   assert.equal(broken.ok, false);
+});
+
+test("a full-length video job can be bought: the call limit covers its worst case with padding", async () => {
+  const { call, desk } = budgetSetup("video");
+  const started = await answerOf(await call({ action: "start", job: { prompt: "a kite", seconds: 5 } }, 5_100));
+  assert.match(String(started.content!.task), /^t_/);
+  assert.equal(started.content!.max_units, 5_100);
+  const short = await call({ action: "start", job: { prompt: "a kite", seconds: 5 } }, 5_000);
+  assert.equal(short.status, 400);
+  assert.match(await short.text(), /max_too_low/);
+  await desk.idle();
 });
 
 test("over real HTTP the file arrives byte for byte, and a range is honoured", async () => {

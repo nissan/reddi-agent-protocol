@@ -10,6 +10,12 @@ export const MEDIA_KINDS: readonly MediaKind[] = ["speech", "image", "video"];
 
 /** Output tokens a second of speech or video is counted as: one a millisecond. */
 export const TOKENS_PER_SECOND = 1_000;
+/** A result may run this much past its asked length (encoders pad) before it counts as over the limit. */
+export const LENGTH_TOLERANCE = 1.02;
+/** The most a video job of this many seconds can bill, in output tokens (milliseconds), padding included. */
+export function videoWorstUnits(seconds: number): number {
+  return Math.ceil(seconds * LENGTH_TOLERANCE * TOKENS_PER_SECOND);
+}
 
 export type MediaAdapterConfig =
   /** Makes a short tone, a plain image or a one-second clip without a model. Devnet only. */
@@ -303,7 +309,8 @@ export function parseMediaConfig(raw: unknown, context: MediaParseContext, error
   }
 
   if (errors.length > before || !adapter) return undefined;
-  const maxUnits = kind === "image" ? limits.maxCount : limits.maxSeconds * TOKENS_PER_SECOND;
+  // A call's limit must cover the longest job's worst case, so a video provider's includes the padding allowance.
+  const maxUnits = kind === "image" ? limits.maxCount : kind === "video" ? videoWorstUnits(limits.maxSeconds) : limits.maxSeconds * TOKENS_PER_SECOND;
   return {
     kind,
     adapter,

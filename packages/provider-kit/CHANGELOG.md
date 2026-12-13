@@ -23,6 +23,10 @@ All notable changes to this package are documented here. Dates are AEST.
 - Test page: a System One provider's form shows its question, and each decision shows the model's probabilities.
 - Test page: try a speech, image or video provider from your wallet (#1419). For a provider with a `media` section, `rap-provider test-page` shows a job form in place of the chat box, runs start, status and collect from the practice Budget, and plays or shows the result after checking each file's size and SHA-256 against the provider's signed answer. A file that does not match is flagged and the result is not marked verified. The page's content policy now lets it show and play results it holds in memory (`blob:`), and still loads nothing from other sites.
 
+### Fixed
+
+- A video job of the provider's full length can now be bought (#1418). A video job's worst case allows 2% for encoder padding (`ceil(seconds x 1.02 x 1000)` ms), but the most a call could ask was `maxSeconds x 1000`, so a job at `maxSeconds` was refused as `max_too_low` at any `max_tokens` the 402 allowed. A video provider's output limit now includes the padding (3,060 for 3 s, 5,100 for 5 s), in the 402, the ADL and the metadata's `maximum.maxUnits`. Found in the devnet proof on a home GPU. Run `rap-provider register` again so the listing shows the new limit.
+
 ## 0.8.0 — 2026-12-11
 
 ### Added

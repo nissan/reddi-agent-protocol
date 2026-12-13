@@ -27,7 +27,7 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { join, resolve, sep } from "node:path";
 import { commandWorkDir, mediaAdapterFor, type CheckedJob, type MediaAdapter } from "./media-adapters.js";
 import { clearCommandWork } from "./media-command.js";
-import { TOKENS_PER_SECOND, type MediaConfig, type MediaKind } from "./media-config.js";
+import { LENGTH_TOLERANCE, TOKENS_PER_SECOND, videoWorstUnits, type MediaConfig, type MediaKind } from "./media-config.js";
 import { MEDIA_CONTENT_TYPES, measureMediaFile, type MediaFileType } from "./media-measure.js";
 import { UpstreamRefusal, type Upstream, type UpstreamCaller, type UpstreamRequest } from "./upstream.js";
 
@@ -42,8 +42,6 @@ const SIGNATURE = /^[A-Za-z0-9_-]{43}$/;
  * and that lease must outlast it.
  */
 export const RUN_TIME_LIMIT_MS = 240_000;
-/** A result may run this much past `maxSeconds` (encoders pad) before it counts as over the limit. */
-const LENGTH_TOLERANCE = 1.02;
 
 export interface MediaTaskFile {
   name: string;
@@ -293,7 +291,7 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
     }
     const seconds = j.seconds === undefined ? Math.min(5, limits.maxSeconds) : j.seconds;
     if (typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > limits.maxSeconds) throw bad(`job.seconds must be a whole number from 1 to ${limits.maxSeconds}.`);
-    return { job: { kind: "video", prompt, seconds }, worstUnits: Math.ceil(seconds * LENGTH_TOLERANCE * TOKENS_PER_SECOND) };
+    return { job: { kind: "video", prompt, seconds }, worstUnits: videoWorstUnits(seconds) };
   }
 
   /** Measures what the adapter returned and keeps the files. Throws with the reason when the result cannot be sold. */
