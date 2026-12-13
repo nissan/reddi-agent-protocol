@@ -32,7 +32,7 @@ export function standardPaymentLabels(stated: unknown): StandardPaymentLabel[] {
 }
 
 /** One sentence for the listing: which standard payments, and what they do not carry. */
-export function standardPaymentSummary(labels: readonly StandardPaymentLabel[], options: { decision?: boolean } = {}): string {
+export function standardPaymentSummary(labels: readonly StandardPaymentLabel[], options: { decision?: boolean; media?: boolean } = {}): string {
   if (labels.length === 0) return ""
   const names = labels.map((label) => label.name)
   const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
@@ -40,6 +40,15 @@ export function standardPaymentSummary(labels: readonly StandardPaymentLabel[], 
   if (options.decision) return `Also takes ${list}. These are direct payments, not RAP escrow: no judge and no rating. You pay the price of one decision; it comes back if the answer does not fit.`
   const refunding = labels.filter((label) => label.refundOfUnusedTokens).map((label) => label.name)
   const fixed = labels.length - refunding.length
+  // A media job is priced by the second or by the image, so the sentence speaks of the job and its result, not of tokens.
+  if (options.media) {
+    const paid = refunding.length === 0
+      ? "You pay the fixed maximum for a job; a shorter or smaller result is not refunded."
+      : fixed === 0
+        ? "You deposit the maximum for a job and get back what the result did not use."
+        : `On ${refunding.join(" and ")} you get back what the result did not use; on the rest you pay the fixed maximum for a job.`
+    return `Also takes ${list} for jobs done in one call. These are direct payments, not RAP escrow: no judge and no rating. ${paid}`
+  }
   const refund = refunding.length === 0
     ? "You pay the fixed maximum for a call; unused tokens are not refunded."
     : fixed === 0

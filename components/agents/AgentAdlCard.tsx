@@ -76,6 +76,8 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
     : undefined
   // A decision provider sells one answer at one price: from Budgets, and by any standard payment it states.
   const decision = unit?.unit === "decision" && perUnit !== undefined
+  // Speech, video and images are priced by a unit of the result (a second, an image).
+  const media = unit?.unit !== undefined && unit.unit !== "decision" && perUnit !== undefined
   const perThousand = decision ? timesThousand(perUnit) : undefined
   const answers = decision ? allowedAnswers(data.adl.harness?.evalGates) : undefined
   const latency = decision ? data.adl.model?.cost?.latencyBudget : undefined
@@ -160,7 +162,7 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
         {standard.length > 0 ? (
           <div data-testid="agent-adl-standard-payments">
             <dt className="text-xs uppercase tracking-wider text-gray-500">Standard payments</dt>
-            <dd className="mt-1 text-white">{standardPaymentSummary(standard, { decision })}</dd>
+            <dd className="mt-1 text-white">{standardPaymentSummary(standard, { decision, media })}</dd>
           </div>
         ) : null}
         <div>
