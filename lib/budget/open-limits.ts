@@ -48,7 +48,7 @@ export async function openBudgetRoom(
   // posting a made-up wallet's address to a fresh Solana Pay link, so it holds no slot at all until
   // its Budget is open on chain (nothing is at stake before then). The ceiling is soft by the QRs in
   // flight, which the QR routes' own rate limits bound.
-  records = records.filter((r) => !(r.status === "pending" && r.authorization?.kind === "commitment"));
+  records = records.filter((r) => !(r.status === "pending" && r.authorization?.kind === "qr-unclaimed"));
   if (records.length >= limits.total) {
     return { ok: false, status: 503, code: "budgets_full", message: "RAP has as many Budgets open as it takes for now. Try again later, or close a Budget you no longer use." };
   }

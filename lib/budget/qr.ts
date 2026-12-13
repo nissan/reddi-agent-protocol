@@ -1,42 +1,41 @@
 /**
  * Server only. Buying an agent's Budget by scanning a Solana Pay QR with a
- * phone wallet (#1375).
+ * phone wallet (#1375), and claiming its key with that wallet (#1489).
  *
- * The connect-wallet path on `/budget` asks the wallet for two signatures: a
- * message (`relayAuthorizationMessage`, the payer's consent to the relay's
- * record) and the open transaction. A Solana Pay transaction request can ask
- * only for a transaction, so here the consent rides in the Budget's address:
- * its nonce is `budgetCommitmentNonce` of the record's terms (`./custody`),
- * and only the payer can sign an `open_budget` at that address.
+ * A Solana Pay transaction request can ask only for a transaction, so the
+ * payer's agreement to the terms rides in the Budget's address: its nonce is
+ * `budgetQrCommitmentNonce` of the terms and the QR's ticket id (`./custody`),
+ * and only the payer can sign an `open_budget` there. The alert contact and
+ * the agent key are not in it: whoever shows the QR must not choose them or
+ * hold the key (security review, 13 December 2026).
  *
- * 1. `prepareBudgetQr` (the desktop page): checks the terms, seals them in an
- *    encrypted ticket and answers with the agent secret (for that page only)
- *    and the `solana:` link the QR shows. The agent secret is random and goes
- *    to that page alone; the ticket holds only its SHA-256, so neither the
- *    link nor the server's secret can give the key back.
+ * 1. `prepareBudgetQr` (the desktop page): checks the terms and answers a
+ *    sealed ticket and the `solana:` link. No key, no email.
  * 2. `buildBudgetQrTransaction` (the wallet's POST): the payer is the wallet
- *    that asks. Builds the terms for that payer, claims the ticket for it (one
- *    wallet per QR; the same wallet asking again gets the same Budget), stores
- *    the pending record and answers with the open transaction, which names
- *    the ticket's reference key read-only after the program's own accounts
- *    (the program ignores extra accounts) and carries a display-only memo.
- * 3. `findBudgetQr` (the desktop page polls): finds the transaction by the
- *    reference, rebuilds the Budget's address from its fee payer and the
- *    ticket's terms, and answers the record id only once that Budget exists
- *    on chain under RAP's program. The page then activates it as on
- *    the connect-wallet path and shows the key once.
+ *    that asks. Claims the ticket for it (one wallet per QR), stores an
+ *    unclaimed record and answers the open, which names the ticket's
+ *    reference read-only after the program's accounts and carries a
+ *    display-only memo.
+ * 3. `findBudgetQr` (the desktop page polls): finds the open by its reference
+ *    and answers the Budget, so the page can send the payer to the claim.
+ * 4. `budgetQrClaimView`, `budgetQrClaimMessage`, `claimBudgetQr` (the claim
+ *    page, in the paying wallet's own browser): the payer enters the alert
+ *    email, makes a key on its device and signs the ordinary
+ *    `relayAuthorizationMessage`; the record becomes a signed one and is
+ *    activated (`claimQrSpender`).
  *
- * Devnet only, behind `BUDGET_QR=on`, until the security review and Nissan's
- * go for mainnet.
+ * Devnet only, behind `BUDGET_QR=on`, until a re-review and Nissan's go.
  */
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "crypto";
 import { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { openBudgetInstruction, p256SpenderAddress } from "@redditech/x402-solana/budget";
-import { budgetCommitmentNonce, createSpender, newAgentSecret, recordIdFor, type CustodyDeps } from "./custody";
-import { emailConfirmRequired } from "./email-confirm";
+import { budgetQrCommitmentNonce, claimQrSpender, createUnclaimedQrSpender, qrClaimAuthorization, QR_CLAIM_SECONDS, recordIdFor, relayAuthorizationMessage, type CustodyDeps, type QrCommitment } from "./custody";
+import { emailConfirmRequired, emailProofProblem } from "./email-confirm";
 import { budgetMintFor, budgetNetwork, type BudgetNetwork } from "./network";
-import { associatedTokenAddress, authorizationOf, BUDGET_DISPUTE_SLOTS, BUDGET_JUDGE_SLOTS, checkTerms, formatBase, withPriority, type BudgetFailure, type BudgetTokenName, type CheckedTerms } from "./page";
+import { associatedTokenAddress, authorizationOf, BUDGET_DISPUTE_SLOTS, BUDGET_JUDGE_SLOTS, budgetProviders, checkTerms, formatBase, withPriority, type BudgetFailure, type BudgetTokenName, type CheckedTerms } from "./page";
 import type { DurableCounter } from "./rate-limit";
+import type { SpenderRecord } from "./store";
+import { budgetLinkOrigin } from "./watch";
 
 /** How long a QR stays good. Under `AUTHORIZATION_MAX_AGE_SECONDS` (10 min), which the record's `issuedAt` must meet when the wallet asks. */
 export const BUDGET_QR_TICKET_SECONDS = 8 * 60;
@@ -68,15 +67,12 @@ export function budgetQrEnabled(network: BudgetNetwork, env: Env = process.env):
 }
 
 export type BudgetQrTicket = {
-  v: 2;
-  /** Random, 32 hex characters. Names the one-wallet claim. */
+  v: 3;
+  /** Random, 32 hex characters. Names the one-wallet claim, and the Budget's address commits to it. */
   id: string;
-  /** SHA-256 (hex) of the agent secret, which only the page that asked for the QR was told. */
-  agentKeySha256: string;
   token: BudgetTokenName;
   total: string;
   providerIds: string[];
-  email: string;
   judged: boolean;
   /** How long the Budget stays open, in hours (one of `BUDGET_OPEN_HOUR_CHOICES`). */
   openHours: number;
@@ -93,13 +89,12 @@ function ticketKey(secret: Buffer): Buffer {
 
 /** Binds a ticket to one network and program: a server with the same secret elsewhere cannot open it. */
 function ticketAad(network: BudgetNetwork, programId: PublicKey): Buffer {
-  return Buffer.from(`reddi-budget-qr/2|${network}|${programId.toBase58()}`);
+  return Buffer.from(`reddi-budget-qr/3|${network}|${programId.toBase58()}`);
 }
 
 /**
  * Seals a ticket with AES-256-GCM. Encrypted, not only signed: the link goes
- * to the wallet's servers and to anyone who sees the screen, and it holds the
- * alert email.
+ * to the wallet's servers and to anyone who sees the screen.
  */
 export function sealBudgetQrTicket(ticket: BudgetQrTicket, secret: Buffer, network: BudgetNetwork, programId: PublicKey): string {
   const iv = randomBytes(12);
@@ -133,7 +128,7 @@ export function openBudgetQrTicket(
   } catch {
     return undefined;
   }
-  if (t.v !== 2 || typeof t.id !== "string" || !HEX32.test(t.id) || typeof t.agentKeySha256 !== "string" || !/^[0-9a-f]{64}$/.test(t.agentKeySha256) || typeof t.reference !== "string" || !BASE58.test(t.reference)) return undefined;
+  if (t.v !== 3 || typeof t.id !== "string" || !HEX32.test(t.id) || typeof t.reference !== "string" || !BASE58.test(t.reference)) return undefined;
   if (typeof t.exp !== "number" || !Number.isSafeInteger(t.exp) || (t.exp + graceSeconds) * 1000 <= nowMs) return undefined;
   if (typeof t.issuedAt !== "number" || !Number.isSafeInteger(t.issuedAt) || typeof t.openHours !== "number" || !Number.isSafeInteger(t.openHours)) return undefined;
   return t as BudgetQrTicket;
@@ -154,26 +149,24 @@ export function budgetQrClaimWindow(ticket: Pick<BudgetQrTicket, "issuedAt" | "e
 
 /** Any valid address stands in for the payer while the terms are checked before anyone scans. */
 const NO_PAYER_YET = "11111111111111111111111111111111";
+/** The terms checks want an alert address; the payer gives the real one at the claim, and this one is never stored or committed to. */
+const NO_EMAIL_YET = "claim-with-your-wallet@example.com";
 
 /** Step 1, for the desktop page: the sealed ticket, the agent secret, and the link for the QR. */
 export function prepareBudgetQr(
   input: { body: Record<string, unknown>; programId: PublicKey; secret: Buffer; origin: string; nowMs?: number; env?: Env },
-): { ok: true; ticket: string; agentSecret: string; solanaPayUrl: string; reference: string; expiresAt: number } | BudgetFailure {
+): { ok: true; ticket: string; solanaPayUrl: string; reference: string; expiresAt: number } | BudgetFailure {
   const env = input.env ?? process.env;
   const nowMs = input.nowMs ?? Date.now();
-  // A confirmed alert address is tied to the wallet, which nobody knows until the scan.
-  if (emailConfirmRequired(budgetNetwork(env), env)) return fail(409, "qr_needs_wallet", "Here the alert email is confirmed for one wallet, so open the Budget with a connected wallet instead.");
-  const checked = checkTerms({ ...input.body, payer: NO_PAYER_YET, nonce: undefined, emailProof: undefined }, input.programId, env);
+  // The alert email is given and confirmed at the claim, when the wallet is known.
+  const checked = checkTerms({ ...input.body, payer: NO_PAYER_YET, email: NO_EMAIL_YET, nonce: undefined, emailProof: undefined }, input.programId, env, { emailLater: true });
   if ("ok" in checked) return checked;
-  const { agentSecret, agentKeySha256 } = newAgentSecret();
   const ticket: BudgetQrTicket = {
-    v: 2,
+    v: 3,
     id: randomBytes(16).toString("hex"),
-    agentKeySha256,
     token: checked.token,
     total: checked.total.toString(),
     providerIds: checked.providers.map((p) => p.id),
-    email: checked.email,
     judged: !checked.releaseOnCompletion,
     openHours: Number(checked.openSlots / BigInt(9_000)),
     issuedAt: Math.floor(nowMs / 1000),
@@ -182,7 +175,7 @@ export function prepareBudgetQr(
   };
   const sealed = sealBudgetQrTicket(ticket, input.secret, checked.network, input.programId);
   const payUrl = `${input.origin}${BUDGET_QR_PAY_PATH}?t=${sealed}`;
-  return { ok: true, ticket: sealed, agentSecret, solanaPayUrl: `solana:${encodeURIComponent(payUrl)}`, reference: ticket.reference, expiresAt: ticket.exp };
+  return { ok: true, ticket: sealed, solanaPayUrl: `solana:${encodeURIComponent(payUrl)}`, reference: ticket.reference, expiresAt: ticket.exp };
 }
 
 /** The terms of a ticket for one payer, with the nonce that commits to them. */
@@ -190,22 +183,26 @@ export function budgetQrTermsFor(
   ticket: BudgetQrTicket,
   payer: string,
   programId: PublicKey,
-  agentKeySha256: string,
   env: Env,
-): { t: CheckedTerms; authorization: ReturnType<typeof authorizationOf> } | BudgetFailure {
-  const raw = { payer, token: ticket.token, total: ticket.total, providerIds: ticket.providerIds, email: ticket.email, judged: ticket.judged, openHours: ticket.openHours };
-  const first = checkTerms({ ...raw, nonce: undefined }, programId, env);
+): { t: CheckedTerms; commitment: QrCommitment } | BudgetFailure {
+  const raw = { payer, token: ticket.token, total: ticket.total, providerIds: ticket.providerIds, email: NO_EMAIL_YET, judged: ticket.judged, openHours: ticket.openHours };
+  const commitmentOf = (c: CheckedTerms): QrCommitment => {
+    // Contact, key and issue time are not committed to (`budgetQrCommitmentMessage`); the payer signs them at the claim.
+    const a = authorizationOf(c, 0, programId, env, "-");
+    return { network: a.network, payer: a.payer, providers: a.providers, maxReserve: a.maxReserve, terms: a.terms, ticket: ticket.id };
+  };
+  const first = checkTerms({ ...raw, nonce: undefined }, programId, env, { emailLater: true });
   if ("ok" in first) return first;
-  const nonce = budgetCommitmentNonce(authorizationOf(first, ticket.issuedAt, programId, env, agentKeySha256));
-  const t = checkTerms({ ...raw, nonce: nonce.toString("hex") }, programId, env);
+  const nonce = budgetQrCommitmentNonce(commitmentOf(first));
+  const t = checkTerms({ ...raw, nonce: nonce.toString("hex") }, programId, env, { emailLater: true });
   if ("ok" in t) return t;
-  return { t, authorization: authorizationOf(t, ticket.issuedAt, programId, env, agentKeySha256) };
+  return { t, commitment: commitmentOf(t) };
 }
 
 /** What the wallet shows beside the transaction. Display only: nothing relies on it, and it is public on chain, so no email. */
-export function budgetQrMemo(t: CheckedTerms, decimals: number): string {
+export function budgetQrMemo(t: CheckedTerms, decimals: number, env: Env = process.env): string {
   const hours = Number(t.openSlots / BigInt(9_000));
-  return `Reddi Agent Protocol Budget: ${formatBase(t.total, decimals)} ${t.token} for your agent, open ${hours} h, ${t.providers.length} provider${t.providers.length === 1 ? "" : "s"}. The agent key goes to the page that showed this QR.`;
+  return `Reddi Agent Protocol Budget: ${formatBase(t.total, decimals)} ${t.token} for your agent, open ${hours} h, ${t.providers.length} provider${t.providers.length === 1 ? "" : "s"}. Claim its agent key with this wallet at ${new URL(budgetLinkOrigin(env)).host}/budget/claim.`;
 }
 
 /**
@@ -238,9 +235,9 @@ export async function buildBudgetQrTransaction(
     return fail(400, "invalid_payer", "Send the wallet's account.");
   }
   if (!deps.signer) return fail(503, "custody_not_configured", "Budgets are not switched on for this server yet.");
-  const terms = budgetQrTermsFor(ticket, input.account, input.programId, ticket.agentKeySha256, env);
+  const terms = budgetQrTermsFor(ticket, input.account, input.programId, env);
   if ("ok" in terms) return terms;
-  const { t, authorization } = terms;
+  const { t, commitment } = terms;
   const id = recordIdFor(t.network, t.budget.toBase58());
 
   const lookUp = async () => {
@@ -265,7 +262,7 @@ export async function buildBudgetQrTransaction(
       const again = await lookUp();
       if (!again.ok || !again.record || !sameWallet(again.record)) return fail(409, "qr_used", "This QR has already been used. Make a fresh one on the page.");
     } else {
-      const created = await createSpender({ ...authorization, signature: { commitment: true }, nonce: t.nonce.toString("hex"), agentSecret: undefined, programId: input.programId }, { ...deps, nowMs });
+      const created = await createUnclaimedQrSpender({ ...commitment, budget: t.budget.toBase58(), nonce: t.nonce.toString("hex"), issuedAt: ticket.issuedAt, programId: input.programId }, { ...deps, nowMs });
       if (!created.ok) {
         const status = created.code === "store_unavailable" || created.code === "custody_not_configured" || created.code === "alerts_not_configured" ? 503 : 400;
         // The claim is spent; the page offers a fresh QR.
@@ -294,14 +291,14 @@ export async function buildBudgetQrTransaction(
   // Solana Pay: the reference, read-only, after every account the program reads (it ignores the rest).
   open.keys.push({ pubkey: new PublicKey(ticket.reference), isSigner: false, isWritable: false });
   const decimals = t.token === "SOL" ? 9 : 6;
-  const memo = new TransactionInstruction({ programId: MEMO_PROGRAM_ID, keys: [], data: Buffer.from(budgetQrMemo(t, decimals), "utf8") });
+  const memo = new TransactionInstruction({ programId: MEMO_PROGRAM_ID, keys: [], data: Buffer.from(budgetQrMemo(t, decimals, env), "utf8") });
   let transaction: string;
   try {
     transaction = withPriority(t.payer, await input.blockhash(), [open, memo], BUDGET_QR_COMPUTE_UNITS);
   } catch {
     return fail(503, "chain_unavailable", "The chain could not be read. Nothing was signed; try again.");
   }
-  return { ok: true, transaction, message: `Open a ${formatBase(t.total, decimals)} ${t.token} Budget for your agent. Its key goes to the page that showed this QR: approve only a QR you made yourself.`, budget: t.budget.toBase58(), id };
+  return { ok: true, transaction, message: `Open a ${formatBase(t.total, decimals)} ${t.token} Budget for your agent. Then claim its key with this wallet at ${new URL(budgetLinkOrigin(env)).host}/budget/claim.`, budget: t.budget.toBase58(), id };
 }
 
 export type BudgetQrChain = {
@@ -335,11 +332,101 @@ export async function findBudgetQr(
     const payer = await input.chain.feePayerOf(s.signature);
     if (!payer || tried.has(payer)) continue;
     tried.add(payer);
-    const terms = budgetQrTermsFor(ticket, payer, input.programId, ticket.agentKeySha256, env);
+    const terms = budgetQrTermsFor(ticket, payer, input.programId, env);
     if ("ok" in terms) continue;
     if ((await input.chain.ownerOf(terms.t.budget)) !== input.programId.toBase58()) continue;
     const budget = terms.t.budget.toBase58();
     return { ok: true, state: "found", id: recordIdFor(terms.t.network, budget), budget, payer };
   }
   return { ok: true, state: "waiting" };
+}
+
+/** The path of the claim page, for a Budget's address. */
+export function budgetQrClaimPath(budget: string): string {
+  return `/budget/claim?b=${encodeURIComponent(budget)}`;
+}
+
+export type BudgetQrClaimView = {
+  budget: string;
+  payer: string;
+  token: string;
+  /** Base units and the token's decimals. */
+  total: string;
+  decimals: number;
+  providers: { name: string; payee: string }[];
+  judged: boolean;
+  openHours: number;
+  /** Unix seconds: the claim must be made before this. */
+  claimBy: number;
+  state: "unclaimed" | "claimed" | "expired";
+  /** Whether the alert email must be confirmed for this wallet before the claim. */
+  emailConfirm: boolean;
+};
+
+/** What the claim page shows of a QR Budget. All of it is public on chain already, but for the provider names. */
+export function budgetQrClaimView(record: SpenderRecord | undefined, nowMs: number = Date.now(), env: Env = process.env): BudgetQrClaimView | BudgetFailure {
+  if (!record || !record.budget || !record.terms || !record.qrTicket || !record.authorization) return fail(404, "unknown_budget", "No Budget bought by QR has that address.");
+  const t = record.terms;
+  const named = new Map(budgetProviders(env).map((p) => [p.payee, p.name]));
+  const claimBy = record.authorization.kind === "qr-unclaimed" ? record.authorization.issuedAt + QR_CLAIM_SECONDS : 0;
+  const state = record.authorization.kind !== "qr-unclaimed" ? "claimed" : Math.floor(nowMs / 1000) > claimBy || record.status !== "pending" ? "expired" : "unclaimed";
+  return {
+    budget: record.budget,
+    payer: record.payer,
+    token: t.tokenName,
+    total: t.total,
+    decimals: t.tokenName === "SOL" ? 9 : 6,
+    providers: record.expectedPayees.map((payee) => ({ name: named.get(payee) ?? "Provider", payee })),
+    judged: t.judge !== null,
+    openHours: Number(BigInt(t.openSlots) / BigInt(9_000)),
+    claimBy,
+    state,
+    emailConfirm: emailConfirmRequired(record.network, env),
+  };
+}
+
+/** The text the paying wallet signs to claim the key (`relayAuthorizationMessage` with the payer's contact and key hash). */
+export function budgetQrClaimMessage(
+  record: SpenderRecord | undefined,
+  claim: { email: unknown; agentKeySha256: unknown },
+  nowMs: number = Date.now(),
+): { ok: true; message: string; issuedAt: number } | BudgetFailure {
+  if (typeof claim.email !== "string" || claim.email.length > 254) return fail(400, "contact_required", "Give the email for this Budget's alerts.");
+  if (typeof claim.agentKeySha256 !== "string" || !/^[0-9a-f]{64}$/.test(claim.agentKeySha256)) return fail(400, "invalid_agent_key", "The agent key's hash is not valid.");
+  if (!record) return fail(404, "unknown_budget", "No Budget bought by QR has that address.");
+  const issuedAt = Math.floor(nowMs / 1000);
+  const a = qrClaimAuthorization(record, { email: claim.email.trim(), agentKeySha256: claim.agentKeySha256, issuedAt });
+  if (!a) return fail(409, "already_claimed", "This Budget's key has already been claimed, or it was not bought by QR.");
+  return { ok: true, message: Buffer.from(relayAuthorizationMessage(a)).toString("base64"), issuedAt };
+}
+
+/** The claim itself: the alert email's confirmation where it is required, then `claimQrSpender`. */
+export async function claimBudgetQr(
+  input: { id: string; body: Record<string, unknown>; programId: PublicKey; nowMs?: number; env?: Env },
+  deps: CustodyDeps,
+): Promise<{ ok: true; id: string; budget: string } | BudgetFailure> {
+  const env = input.env ?? process.env;
+  const b = input.body;
+  if (typeof b.email !== "string" || typeof b.agentKeySha256 !== "string" || typeof b.signature !== "string" || b.signature.length > 200 || typeof b.issuedAt !== "number") {
+    return fail(400, "invalid_request", "Send the email, the key's hash, the issue time and the wallet's signature.");
+  }
+  let record;
+  try {
+    record = await deps.store.byId(input.id);
+  } catch {
+    return fail(503, "store_unavailable", "The Budget could not be looked up; try again.");
+  }
+  if (!record) return fail(404, "unknown_budget", "No Budget bought by QR has that address.");
+  const unproved = emailProofProblem({ network: record.network, payer: record.payer, email: b.email.trim(), proof: b.emailProof, nowMs: input.nowMs, env });
+  if (unproved === "not_configured") return fail(503, "email_confirm_not_configured", "Claims are paused while alert confirmation is set up. Try again later.");
+  if (unproved) return fail(409, "email_unconfirmed", "Confirm your alert email first: we send a link to it, and you can claim the key once you have opened it.");
+  const claimed = await claimQrSpender(
+    { id: input.id, email: b.email, agentKeySha256: b.agentKeySha256, issuedAt: b.issuedAt, signature: b.signature, programId: input.programId },
+    { ...deps, ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}), env },
+  );
+  if (!claimed.ok) {
+    const status = { not_the_payer: 403, unknown_budget_key: 404, already_claimed: 409, claim_expired: 410, budget_not_found: 409, store_unavailable: 503, chain_unavailable: 503, alerts_not_configured: 503, wrong_cluster: 503 }[claimed.code] ?? 400;
+    return fail(status, claimed.code, claimed.message);
+  }
+  return { ok: true, id: claimed.record.id, budget: claimed.record.budget! };
 }

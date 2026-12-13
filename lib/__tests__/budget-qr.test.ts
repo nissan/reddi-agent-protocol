@@ -5,10 +5,10 @@
  * commits to the record's terms, one wallet per QR, and the signer refuses a
  * record whose terms were changed.
  */
-import { createHash, generateKeyPairSync, sign as nodeSign } from "crypto";
+import { createHash, createPrivateKey, generateKeyPairSync, sign as nodeSign } from "crypto";
 import { ComputeBudgetProgram, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { BUDGET_DISCRIMINATORS, BUDGET_FLAG_P256_SPENDER, budgetAddress, compressP256PublicKey, p256SpenderAddress } from "@redditech/x402-solana/budget";
-import { activateSpender, budgetCommitmentMessage, budgetCommitmentNonce, recordAuthorizationProblem, recordIdFor } from "@/lib/budget/custody";
+import { activateSpender, budgetQrCommitmentMessage, budgetQrCommitmentNonce, QR_CLAIM_SECONDS, recordAuthorizationProblem } from "@/lib/budget/custody";
 import type { SpenderSigner } from "@/lib/budget/kms";
 import { openBudgetLimits, openBudgetRoom } from "@/lib/budget/open-limits";
 import { BUDGET_DISPUTE_SLOTS, BUDGET_OPEN_SLOTS, budgetProviders } from "@/lib/budget/page";
@@ -16,7 +16,10 @@ import {
   BUDGET_QR_COMPUTE_UNITS,
   BUDGET_QR_FIND_GRACE_SECONDS,
   BUDGET_QR_TICKET_SECONDS,
+  budgetQrClaimMessage,
+  budgetQrClaimView,
   budgetQrClaimWindow,
+  claimBudgetQr,
   budgetQrEnabled,
   buildBudgetQrTransaction,
   findBudgetQr,
@@ -102,24 +105,16 @@ describe("Budget QR: switch", () => {
 });
 
 describe("Budget QR: prepare", () => {
-  it("answers a solana: link to this app and the agent secret, and the link holds neither the secret nor the email", () => {
+  it("answers a solana: link to this app and no key: the page that shows the QR never holds one (#1489)", () => {
     const prepared = prepare();
-    expect(prepared.agentSecret).toMatch(/^rap_budget_[A-Za-z0-9_-]{43}$/);
+    expect(prepared).not.toHaveProperty("agentSecret");
     const url = decodeURIComponent(prepared.solanaPayUrl.replace(/^solana:/, ""));
     expect(url.startsWith(`${ORIGIN}/api/budget/v1/qr/pay?t=`)).toBe(true);
-    expect(url).not.toContain(prepared.agentSecret);
-    expect(url).not.toContain("me@example.com");
-    expect(url).not.toContain(Buffer.from("me@example.com").toString("base64url"));
     expect(prepared.expiresAt).toBe(Math.floor(NOW_MS / 1000) + BUDGET_QR_TICKET_SECONDS);
-  });
-
-  it("gives each QR its own random key and puts only its hash in the ticket (security review A-04, B-05)", () => {
-    const one = prepare();
-    const two = prepare();
-    expect(one.agentSecret).not.toBe(two.agentSecret);
-    const ticket = openBudgetQrTicket(one.ticket, SECRET, "solana-devnet", PROGRAM, NOW_MS)!;
-    expect(ticket.agentKeySha256).toBe(createHash("sha256").update(one.agentSecret).digest("hex"));
-    expect(JSON.stringify(ticket)).not.toContain(one.agentSecret);
+    const ticket = openBudgetQrTicket(prepared.ticket, SECRET, "solana-devnet", PROGRAM, NOW_MS)!;
+    expect(JSON.stringify(ticket)).not.toContain("me@example.com");
+    expect(ticket).not.toHaveProperty("email");
+    expect(ticket).not.toHaveProperty("agentKeySha256");
   });
 
   it("opens a ticket only for the network and program it was sealed for (security review A-06)", () => {
@@ -132,9 +127,8 @@ describe("Budget QR: prepare", () => {
     expect(prepareBudgetQr({ body: { ...body, providerIds: [] }, programId: PROGRAM, secret: SECRET, origin: ORIGIN, nowMs: NOW_MS, env: ENV })).toMatchObject({ ok: false, code: "providers_required" });
   });
 
-  it("refuses where the alert email must be confirmed, because that proof is per wallet (RAP-TUT-PAY S1 on mainnet waits for the review)", () => {
-    const refused = prepareBudgetQr({ body, programId: PROGRAM, secret: SECRET, origin: ORIGIN, nowMs: NOW_MS, env: { ...ENV, BUDGET_REQUIRE_CONFIRMED_EMAIL: "true" } });
-    expect(refused).toMatchObject({ ok: false, code: "qr_needs_wallet" });
+  it("makes a QR where the alert email must be confirmed: that is asked for at the claim, when the wallet is known (#1489 C7)", () => {
+    expect(prepareBudgetQr({ body, programId: PROGRAM, secret: SECRET, origin: ORIGIN, nowMs: NOW_MS, env: { ...ENV, BUDGET_REQUIRE_CONFIRMED_EMAIL: "true" } }).ok).toBe(true);
   });
 
   it("opens only tickets it sealed, and not after they end", () => {
@@ -149,7 +143,7 @@ describe("Budget QR: prepare", () => {
 });
 
 describe("Budget QR: the wallet's transaction (RAP-TUT-PAY-S1)", () => {
-  it("builds the open at the address that commits to the terms, with the reference and a memo, and stores a commitment record", async () => {
+  it("builds the open at the address that commits to the terms, with the reference and a memo, and stores an unclaimed record", async () => {
     const prepared = prepare();
     const wallet = Keypair.generate().publicKey;
     const d = deps();
@@ -169,15 +163,17 @@ describe("Budget QR: the wallet's transaction (RAP-TUT-PAY-S1)", () => {
     const limit = tx.instructions.find((ix) => ix.programId.equals(ComputeBudgetProgram.programId) && ix.data[0] === 2)!;
     expect(limit.data.readUInt32LE(1)).toBe(BUDGET_QR_COMPUTE_UNITS);
     expect(BUDGET_QR_COMPUTE_UNITS).toBeGreaterThanOrEqual(100_000);
-    expect(memo.data.toString("utf8")).not.toContain("me@example.com");
+    expect(memo.data.toString("utf8")).toContain("/budget/claim");
+    expect(built.message).toContain("claim its key with this wallet");
 
     const record = (await d.store.byId(built.id))!;
-    expect(record).toMatchObject({ status: "pending", payer: wallet.toBase58(), budget: built.budget, authorization: { kind: "commitment" } });
+    expect(record).toMatchObject({ status: "pending", payer: wallet.toBase58(), budget: built.budget, authorization: { kind: "qr-unclaimed" }, contact: {}, qrTicket: ticket.id });
     expect(record.authorization?.signature).toBeUndefined();
-    expect(recordAuthorizationProblem(record)).toBeUndefined();
-    // The page's key is the one the record holds the hash of.
-    expect(record.agentSecretSha256).toBe(createHash("sha256").update(prepared.agentSecret).digest("hex"));
+    expect(record.agentSecretSha256).toBeUndefined();
+    // Nothing is approved for it until the payer claims it (#1489 C2).
+    expect(recordAuthorizationProblem(record)).toMatch(/not claimed/);
   });
+
 
   it("keeps the open period the page picked (7 days) through the QR, in the record and the transaction", async () => {
     const prepared = prepareBudgetQr({ body: { ...body, openHours: 168 }, programId: PROGRAM, secret: SECRET, origin: ORIGIN, nowMs: NOW_MS, env: ENV });
@@ -187,7 +183,6 @@ describe("Budget QR: the wallet's transaction (RAP-TUT-PAY-S1)", () => {
     if (!built.ok) throw new Error(built.message);
     const record = (await d.store.byId(built.id))!;
     expect(record.terms?.openSlots).toBe((BigInt(168) * BigInt(9_000)).toString());
-    expect(recordAuthorizationProblem(record)).toBeUndefined();
     const memo = Transaction.from(Buffer.from(built.transaction, "base64")).instructions.find((ix) => ix.programId.equals(MEMO_PROGRAM_ID))!;
     expect(memo.data.toString("utf8")).toContain("open 168 h");
     expect(prepareBudgetQr({ body: { ...body, openHours: 5 }, programId: PROGRAM, secret: SECRET, origin: ORIGIN, nowMs: NOW_MS, env: ENV })).toMatchObject({ ok: false, code: "invalid_open_period" });
@@ -277,40 +272,136 @@ describe("Budget QR: the wallet's transaction (RAP-TUT-PAY-S1)", () => {
     expect(await d.store.withStatus(["pending", "open"])).toHaveLength(0);
   });
 
-  it("activates once the payer's open is on chain, as the connect-wallet path does", async () => {
-    const prepared = prepare();
-    const wallet = Keypair.generate().publicKey;
+  it("is not activated before its payer claims it (#1489 C2)", async () => {
+    const wallet = Keypair.generate();
     const d = deps();
-    const built = await scan(prepared.ticket, wallet, d);
+    const built = await scan(prepare().ticket, wallet.publicKey, d);
     if (!built.ok) throw new Error(built.message);
-    const spender = await p256SpenderAddress(d.signer.publicKey);
-    const accounts = new Map([[built.budget, budgetBytes({ payer: wallet, spender, total: BigInt(30_000_000), allowlist: [new PublicKey(A.payee), new PublicKey(B.payee)] })]]);
-    const chain = {
-      async readAccount(address: PublicKey) {
-        const data = accounts.get(address.toBase58());
-        return data ? { owner: PROGRAM, data } : null;
-      },
-      async reservations() {
-        return [];
-      },
-      async slot() {
-        return CREATED + BigInt(10);
-      },
-      async genesisHash() {
-        return GENESIS_HASH["solana-devnet"];
-      },
-    };
-    const activated = await activateSpender({ id: built.id, programId: PROGRAM }, { ...d, chain } as Parameters<typeof activateSpender>[1]);
+    const activated = await activateSpender({ id: built.id, programId: PROGRAM }, { ...d, chain: await openChain(d, wallet.publicKey, [built.budget]) } as Parameters<typeof activateSpender>[1]);
+    expect(activated).toMatchObject({ ok: false, code: "not_claimed" });
+  });
+});
+
+/** A wallet's Ed25519 signature, as `signMessage` makes it. */
+function walletSign(wallet: Keypair, message: Uint8Array): string {
+  const key = createPrivateKey({
+    key: { kty: "OKP", crv: "Ed25519", d: Buffer.from(wallet.secretKey.subarray(0, 32)).toString("base64url"), x: wallet.publicKey.toBuffer().toString("base64url") },
+    format: "jwk",
+  });
+  return nodeSign(null, message, key).toString("base64");
+}
+
+/** The chain with these Budgets open under RAP's program, for this payer and the relay's spender. */
+async function openChain(d: ReturnType<typeof deps>, payer: PublicKey, budgets: string[]) {
+  const spender = await p256SpenderAddress(d.signer.publicKey);
+  const accounts = new Map(budgets.map((b) => [b, budgetBytes({ payer, spender, total: BigInt(30_000_000), allowlist: [new PublicKey(A.payee), new PublicKey(B.payee)] })]));
+  return {
+    async readAccount(address: PublicKey) {
+      const data = accounts.get(address.toBase58());
+      return data ? { owner: PROGRAM, data } : null;
+    },
+    async reservations() {
+      return [];
+    },
+    async slot() {
+      return CREATED + BigInt(10);
+    },
+    async genesisHash() {
+      return GENESIS_HASH["solana-devnet"];
+    },
+  };
+}
+
+const KEY_HASH = createHash("sha256").update("rap_budget_" + "k".repeat(43)).digest("hex");
+
+/** Scans a fresh QR with `wallet` and opens its Budget on chain; answers the deps (with that chain) and the build. */
+async function boughtByQr(wallet = Keypair.generate()) {
+  const base = deps();
+  const built = await scan(prepare().ticket, wallet.publicKey, base);
+  if (!built.ok) throw new Error(built.message);
+  const d = { ...base, chain: await openChain(base, wallet.publicKey, [built.budget]) };
+  return { d, built, wallet };
+}
+
+async function claimWith(d: Awaited<ReturnType<typeof boughtByQr>>["d"], id: string, signer: Keypair, over: Partial<{ email: string; agentKeySha256: string; nowMs: number; env: Record<string, string> }> = {}) {
+  const record = await d.store.byId(id);
+  const email = over.email ?? "payer@example.com";
+  const agentKeySha256 = over.agentKeySha256 ?? KEY_HASH;
+  const nowMs = over.nowMs ?? NOW_MS + 60_000;
+  const message = budgetQrClaimMessage(record, { email, agentKeySha256 }, nowMs);
+  if (!message.ok) return message;
+  const signature = walletSign(signer, Buffer.from(message.message, "base64"));
+  return claimBudgetQr({ id, body: { email, agentKeySha256, issuedAt: message.issuedAt, signature }, programId: PROGRAM, nowMs, env: over.env ?? ENV }, d as Parameters<typeof claimBudgetQr>[1]);
+}
+
+describe("Budget QR: the paying wallet claims the key (#1489)", () => {
+  it("C1: the payer's signature over its email and key hash makes the record an ordinary signed one, which then activates", async () => {
+    const { d, built, wallet } = await boughtByQr();
+    const view = budgetQrClaimView(await d.store.byId(built.id), NOW_MS + 60_000, ENV);
+    expect(view).toMatchObject({ budget: built.budget, payer: wallet.publicKey.toBase58(), state: "unclaimed", openHours: 72 });
+    const claimed = await claimWith(d, built.id, wallet);
+    expect(claimed).toEqual({ ok: true, id: built.id, budget: built.budget });
+    const record = (await d.store.byId(built.id))!;
+    expect(record).toMatchObject({ contact: { email: "payer@example.com" }, agentSecretSha256: KEY_HASH });
+    expect(record.authorization?.kind).toBeUndefined();
+    expect(record.authorization?.signature).toBeDefined();
+    expect(recordAuthorizationProblem(record)).toBeUndefined();
+    const activated = await activateSpender({ id: built.id, programId: PROGRAM }, { ...d, nowMs: NOW_MS + 60_000 } as Parameters<typeof activateSpender>[1]);
     expect(activated.ok ? "ok" : activated.code).toBe("ok");
+    expect(budgetQrClaimView(await d.store.byId(built.id), NOW_MS + 60_000, ENV)).toMatchObject({ state: "claimed" });
+  });
+
+  it("C3: another wallet's signature is refused, and the record stays unclaimed", async () => {
+    const { d, built } = await boughtByQr();
+    expect(await claimWith(d, built.id, Keypair.generate())).toMatchObject({ ok: false, code: "not_the_payer" });
+    expect((await d.store.byId(built.id))!.authorization?.kind).toBe("qr-unclaimed");
+  });
+
+  it("C4: a record rewritten before the claim (providers, total, judge, ticket) is refused: the address commits to the terms", async () => {
+    for (const rewrite of [
+      (r: SpenderRecord) => ({ ...r, expectedPayees: [Keypair.generate().publicKey.toBase58(), ...r.expectedPayees.slice(1)] }),
+      (r: SpenderRecord) => ({ ...r, terms: { ...r.terms!, total: "60000000" } }),
+      (r: SpenderRecord) => ({ ...r, terms: { ...r.terms!, judge: Keypair.generate().publicKey.toBase58() } }),
+      (r: SpenderRecord) => ({ ...r, qrTicket: "0".repeat(32) }),
+    ]) {
+      const { d, built, wallet } = await boughtByQr();
+      const r = (await d.store.byId(built.id))!;
+      await d.store.update({ ...rewrite(r), version: r.version + 1 });
+      expect(await claimWith(d, built.id, wallet)).toMatchObject({ ok: false, code: "record_untrusted" });
+    }
+  });
+
+  it("C5: a claim before the Budget is open on chain is refused", async () => {
+    const wallet = Keypair.generate();
+    const base = deps();
+    const built = await scan(prepare().ticket, wallet.publicKey, base);
+    if (!built.ok) throw new Error(built.message);
+    const d = { ...base, chain: await openChain(base, wallet.publicKey, []) };
+    expect(await claimWith(d, built.id, wallet)).toMatchObject({ ok: false, code: "budget_not_found" });
+    expect((await d.store.byId(built.id))!.authorization?.kind).toBe("qr-unclaimed");
+  });
+
+  it("C6: a late claim and a second claim are refused", async () => {
+    const { d, built, wallet } = await boughtByQr();
+    const late = NOW_MS + (QR_CLAIM_SECONDS + 1) * 1000;
+    expect(await claimWith(d, built.id, wallet, { nowMs: late })).toMatchObject({ ok: false, code: "claim_expired" });
+    expect(budgetQrClaimView(await d.store.byId(built.id), late, ENV)).toMatchObject({ state: "expired" });
+    expect((await claimWith(d, built.id, wallet)).ok).toBe(true);
+    expect(await claimWith(d, built.id, wallet, { agentKeySha256: "f".repeat(64) })).toMatchObject({ ok: false, code: "already_claimed" });
+  });
+
+  it("C7: where the alert email must be confirmed, the claim needs the wallet's proof", async () => {
+    const { d, built, wallet } = await boughtByQr();
+    const env = { ...ENV, BUDGET_REQUIRE_CONFIRMED_EMAIL: "true", BUDGET_EMAIL_CONFIRM_SECRET: "x".repeat(48) };
+    expect(await claimWith(d, built.id, wallet, { env })).toMatchObject({ ok: false, code: "email_unconfirmed" });
   });
 });
 
 describe("Budget QR: the signer holds the record to the address (RAP-TUT-PAY-S3, S6)", () => {
   async function record(): Promise<SpenderRecord> {
-    const prepared = prepare();
-    const d = deps();
-    const built = await scan(prepared.ticket, Keypair.generate().publicKey, d);
-    if (!built.ok) throw new Error(built.message);
+    const { d, built, wallet } = await boughtByQr();
+    const claimed = await claimWith(d, built.id, wallet);
+    if (!claimed.ok) throw new Error(claimed.message);
     return (await d.store.byId(built.id))!;
   }
 
@@ -327,6 +418,7 @@ describe("Budget QR: the signer holds the record to the address (RAP-TUT-PAY-S3,
     ["payer", (r) => ({ ...r, payer: other() })],
     ["budget", (r) => ({ ...r, budget: other() })],
     ["program", (r) => ({ ...r, terms: { ...r.terms!, programId: other() } })],
+    ["QR ticket", (r) => ({ ...r, qrTicket: "0".repeat(32) })],
   ];
   it.each(cases)("refuses a record whose %s was rewritten", async (_name, rewrite) => {
     const r = await record();
@@ -334,36 +426,31 @@ describe("Budget QR: the signer holds the record to the address (RAP-TUT-PAY-S3,
     expect(recordAuthorizationProblem(rewrite(r))).toBeDefined();
   });
 
-  it("is refused on mainnet whatever the record says, until the review passes", async () => {
+  it("C8: a claimed record is held to the payer's signature and to its address alike", async () => {
     const r = await record();
-    expect(recordAuthorizationProblem({ ...r, network: "solana-mainnet-beta", id: recordIdFor("solana-mainnet-beta", r.budget!) })).toMatch(/not served on this network/);
-  });
-
-  it("refuses a signed record relabelled as a commitment, and a commitment relabelled as signed", async () => {
-    const r = await record();
-    expect(recordAuthorizationProblem({ ...r, authorization: { issuedAt: r.authorization!.issuedAt, signature: Buffer.alloc(64, 1).toString("base64") } })).toBeDefined();
-    // A record at a random-nonce address (the connect-wallet path) is not a commitment to its terms.
+    // Unclaimed again by a rewrite: nothing is approved.
+    expect(recordAuthorizationProblem({ ...r, authorization: { issuedAt: r.authorization!.issuedAt, kind: "qr-unclaimed" } })).toBeDefined();
+    // Its signature moved onto a random-nonce address (the connect-wallet path's) is not the payer's.
     const random = budgetAddress(new PublicKey(r.payer), Buffer.alloc(16, 9), PROGRAM).toBase58();
     expect(recordAuthorizationProblem({ ...r, budget: random })).toBeDefined();
   });
 
-  it("commits to every line of the payer's authorization but the Budget itself", () => {
-    const a = {
+  it("commits to the Budget's terms and the QR's ticket, but not the contact, the key or the issue time", () => {
+    const c = {
       network: "solana-devnet" as const,
       payer: other(),
       providers: [A.payee],
       maxReserve: BigInt(5),
-      contact: { email: "me@example.com" },
-      issuedAt: 1,
-      agentKeySha256: "a".repeat(64),
+      ticket: "a".repeat(32),
       terms: { site: "x", programId: PROGRAM.toBase58(), mint: null, tokenName: "SOL", total: BigInt(10), judge: null, openSlots: BigInt(1), disputeSlots: BigInt(2), judgeSlots: BigInt(3), spenderMayWaive: false },
     };
-    const text = Buffer.from(budgetCommitmentMessage(a)).toString("utf8");
-    expect(text.split("\n")[0]).toBe("Reddi Agent Protocol: Budget terms committed by address v1");
-    expect(text).not.toMatch(/^budget: /m);
-    expect(text).toContain(`agent key hash: ${"a".repeat(64)}`);
-    expect(budgetCommitmentNonce(a)).toHaveLength(16);
-    expect(budgetCommitmentNonce({ ...a, contact: { email: "other@example.com" } }).equals(budgetCommitmentNonce(a))).toBe(false);
+    const text = Buffer.from(budgetQrCommitmentMessage(c)).toString("utf8");
+    expect(text.split("\n")[0]).toBe("Reddi Agent Protocol: Budget terms committed by address v2");
+    expect(text).not.toMatch(/^(budget|alerts email|alerts webhook|agent key hash|issued at): /m);
+    expect(text).toContain(`qr ticket: ${"a".repeat(32)}`);
+    expect(budgetQrCommitmentNonce(c)).toHaveLength(16);
+    expect(budgetQrCommitmentNonce({ ...c, ticket: "b".repeat(32) }).equals(budgetQrCommitmentNonce(c))).toBe(false);
+    expect(budgetQrCommitmentNonce({ ...c, terms: { ...c.terms, total: BigInt(11) } }).equals(budgetQrCommitmentNonce(c))).toBe(false);
   });
 });
 
