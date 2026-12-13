@@ -334,3 +334,14 @@ export function mediaPrice(kind: MediaKind, priceRaw: Record<string, unknown>, e
   }
   return { outputPerMillion, outputUnit: { unit: kind === "image" ? "image" : "second", tokensPerUnit: kind === "image" ? 1 : TOKENS_PER_SECOND } };
 }
+
+/** The plain price a buyer reads, from the per-token price the kit meters with: "0.02 USDC a second" or "0.015 USDC an image". */
+export function mediaPriceText(kind: MediaKind, outputPerMillion: string, currency: string): string {
+  // A second is a thousand tokens and an image is one, so a million tokens are a thousand seconds or a million images.
+  const places = kind === "image" ? 6 : 3;
+  const [whole, fraction = ""] = outputPerMillion.split(".");
+  const digits = whole!.padStart(places + 1, "0");
+  const left = digits.slice(0, digits.length - places).replace(/^0+(?=\d)/, "");
+  const right = (digits.slice(digits.length - places) + fraction).replace(/0+$/, "");
+  return `${right ? `${left}.${right}` : left} ${currency} ${kind === "image" ? "an image" : "a second"}`;
+}

@@ -236,3 +236,14 @@ test("doctor runs one test job through the program, and says where to look when 
   assert.equal(gone.status, "fail");
   assert.match(gone.detail, /is not there/);
 });
+
+test("a media price is worded per second or per image, not per million units", async () => {
+  const { mediaPriceText } = await import("../src/media-config.js");
+  assert.equal(mediaPriceText("speech", "20", "USDC"), "0.02 USDC a second");
+  assert.equal(mediaPriceText("video", "100", "USDC"), "0.1 USDC a second");
+  assert.equal(mediaPriceText("video", "2500", "USDC"), "2.5 USDC a second");
+  assert.equal(mediaPriceText("speech", "0.5", "USDC"), "0.0005 USDC a second");
+  assert.equal(mediaPriceText("image", "15000", "USDC"), "0.015 USDC an image");
+  assert.equal(mediaPriceText("image", "1000000", "USDC"), "1 USDC an image");
+  assert.equal(mediaPriceText("image", "12500000", "USDC"), "12.5 USDC an image");
+});

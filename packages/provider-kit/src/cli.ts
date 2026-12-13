@@ -23,6 +23,7 @@ import { AGENT_REGISTRATION_FEE_LAMPORTS, agentAddress, buildRegisterAgentInstru
 import { checkProviderCluster, checkTokenAccount, treasuryTokenAccount } from "@redditech/x402-solana";
 import { createAssociatedTokenAccountIdempotent } from "./budgets.js";
 import { DEFAULT_CONFIG_FILE, exampleConfig, exampleMediaConfig, isSolTerms, parseProviderConfig, priceSummary, SOLANA_CLI_DEFAULT_KEY, type ProviderConfig } from "./config.js";
+import { mediaPriceText } from "./media-config.js";
 import { formatDoctor, runDoctor } from "./doctor.js";
 import { ADL_PATH, agentRegistrationUrl, providerAdl, providerAdlText, providerAgentRegistration } from "./adl.js";
 import { AGENT_REGISTRY_MIN_LAMPORTS, createAgentRegistryClient, type AgentRegistryClient } from "./agent-registry.js";
@@ -231,7 +232,7 @@ export async function runCli(args: string[], io: CliIo): Promise<number> {
     }
     const { terms } = config;
     io.out(config.media
-      ? `${config.name} is listening on :${config.port} (${config.network}). Selling ${config.media.kind}, ${terms.price.outputPerMillion} ${terms.price.currency} per million ${config.media.kind === "image" ? "images" : "milliseconds"}; results kept in ${config.media.results.dir}.${config.media.adapter.type === "mock" ? " The mock adapter is ON." : ""}`
+      ? `${config.name} is listening on :${config.port} (${config.network}). Selling ${config.media.kind}, ${mediaPriceText(config.media.kind, terms.price.outputPerMillion, terms.price.currency)}; results kept in ${config.media.results.dir}.${config.media.adapter.type === "mock" ? " The mock adapter is ON." : ""}`
       : `${config.name} is listening on :${config.port} (${config.network}). ${priceSummary(config)}.${config.upstream.mock ? " Mock answers are ON." : ""}`);
     const stop = () => void started.close().then(() => process.exit(0));
     process.once("SIGINT", stop);

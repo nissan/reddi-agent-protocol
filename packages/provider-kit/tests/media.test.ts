@@ -645,7 +645,7 @@ test("S12 doctor: a media provider is proved with one unpaid test job and its si
     });
   const find = (result: Awaited<ReturnType<typeof runDoctor>>, name: string) => result.checks.find((c) => c.name === name);
   const good = await run(200);
-  assert.match(find(good, "Configuration")!.detail, /speech from test\/model-1, 20 USDC per million milliseconds, at most 60 s a job/);
+  assert.match(find(good, "Configuration")!.detail, /speech from test\/model-1, 0.02 USDC a second, at most 60 s a job/);
   assert.equal(find(good, "Media model")!.status, "warn");
   assert.equal(find(good, "Media test job")!.status, "pass");
   assert.match(find(good, "Media test job")!.detail, /a test job made 1\.667 s of speech \(wav\), \d+ bytes, in [\d.]+ s; nothing was charged/);
