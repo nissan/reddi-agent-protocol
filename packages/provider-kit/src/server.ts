@@ -17,7 +17,7 @@ import { FilePendingSettleStore } from "./pending.js";
 import { dirname, join } from "node:path";
 import { MeteredSessionLedger } from "@redditech/x402-solana";
 import { createMediaDesk, type MediaDesk } from "./media.js";
-import { createAnthropicUpstream, createMockUpstream, createOpenAiCompatibleUpstream, type Upstream } from "./upstream.js";
+import { createAnthropicUpstream, createMockUpstream, createOpenAiCompatibleUpstream, createSystemOneUpstream, type Upstream } from "./upstream.js";
 
 /** How often sessions are checked for an idle timeout or a refund window that is about to open. */
 export const SESSION_SWEEP_MS = 30_000;
@@ -60,6 +60,7 @@ export function upstreamFor(config: ProviderConfig): Upstream {
   const u = config.upstream;
   if (u.mock) return createMockUpstream();
   if (u.provider === "anthropic") return createAnthropicUpstream({ apiKey: u.apiKey, timeoutMs: u.timeoutMs, ...(u.effort ? { effort: u.effort } : {}), ...(u.thinking ? { thinking: u.thinking } : {}), ...(u.webSearch ? { webSearch: u.webSearch } : {}) });
+  if (u.provider === "systemone" && u.baseUrl) return createSystemOneUpstream({ baseUrl: u.baseUrl, apiKey: u.apiKey, timeoutMs: u.timeoutMs });
   return u.baseUrl ? createOpenAiCompatibleUpstream({ baseUrl: u.baseUrl, apiKey: u.apiKey, timeoutMs: u.timeoutMs }) : createMockUpstream();
 }
 

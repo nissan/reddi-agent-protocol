@@ -79,7 +79,7 @@ export interface ProviderConfigFile {
   model: string;
   /** The chat model behind the provider. A media provider (`media`) leaves it out: its model is named in `media.adapter`. */
   upstream?: {
-    /** "openai-compatible" (the default) calls `baseUrl`; "anthropic" calls Claude through the Anthropic API. */
+    /** "openai-compatible" (the default) calls `baseUrl`; "anthropic" calls Claude through the Anthropic API; "systemone" asks a System One decision model at `baseUrl` (with `decision`). */
     provider?: string;
     /** An OpenAI-compatible base URL, for example https://openrouter.ai/api/v1 or http://localhost:11434/v1. */
     baseUrl?: string;
@@ -322,7 +322,7 @@ export interface ProviderConfig {
   wallet: string;
   publicUrl: string;
   model: string;
-  upstream: { provider: "openai-compatible" | "anthropic"; baseUrl?: string; model: string; apiKey?: string; apiKeyEnv: string; mock: boolean; timeoutMs: number; effort?: ClaudeEffort; thinking?: ClaudeThinking; warmUp?: { onStart: boolean; keepWarmMinutes?: number }; webSearch?: WebSearchConfig };
+  upstream: { provider: "openai-compatible" | "anthropic" | "systemone"; baseUrl?: string; model: string; apiKey?: string; apiKeyEnv: string; mock: boolean; timeoutMs: number; effort?: ClaudeEffort; thinking?: ClaudeThinking; warmUp?: { onStart: boolean; keepWarmMinutes?: number }; webSearch?: WebSearchConfig };
   terms: ProviderTerms;
   /** What one output unit is, when the provider counts output in units of what it makes. */
   outputUnit?: AdlOutputUnit;
@@ -455,15 +455,21 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const upstreamRaw = !hasMedia && isRecord(file.upstream) ? file.upstream : {};
   const mock = upstreamRaw.mock === true;
   const upstreamProvider = text(upstreamRaw.provider) || "openai-compatible";
-  if (upstreamProvider !== "openai-compatible" && upstreamProvider !== "anthropic") errors.push('upstream.provider: must be "openai-compatible" or "anthropic"');
+  if (upstreamProvider !== "openai-compatible" && upstreamProvider !== "anthropic" && upstreamProvider !== "systemone") errors.push('upstream.provider: must be "openai-compatible", "anthropic" or "systemone"');
   const claude = upstreamProvider === "anthropic";
+  // A System One decision model: asked one typed question, answers with probabilities. It sells decisions and nothing else.
+  const systemOne = upstreamProvider === "systemone";
+  if (systemOne) {
+    if (file.decision === undefined) errors.push('decision: a System One model (upstream.provider "systemone") sells decisions; add a decision block with its answers and question');
+    if (file.systemPrompt !== undefined || file.systemPromptFile !== undefined) errors.push("systemPrompt: a System One model takes no system prompt; put what it is asked in decision.question");
+  }
   const baseUrl = claude ? "" : text(upstreamRaw.baseUrl).replace(/\/+$/, "");
   const effort = text(upstreamRaw.effort);
   if (effort && (!claude || !CLAUDE_EFFORTS.includes(effort as ClaudeEffort))) errors.push(`upstream.effort: only for the anthropic provider, one of ${CLAUDE_EFFORTS.join(", ")}`);
   const thinking = text(upstreamRaw.thinking);
   if (thinking && (!claude || (thinking !== "adaptive" && thinking !== "off"))) errors.push('upstream.thinking: only for the anthropic provider, "adaptive" or "off"');
   // A model on the operator's own network may be plain http; the key is then the operator's concern.
-  if (!hasMedia && !mock && !claude && !serviceUrl(baseUrl, { allowHttpAnywhere: true })) errors.push('upstream.baseUrl: must be an OpenAI-compatible base URL such as "https://openrouter.ai/api/v1", or set upstream.mock to true');
+  if (!hasMedia && !mock && !claude && !serviceUrl(baseUrl, { allowHttpAnywhere: true })) errors.push(systemOne ? 'upstream.baseUrl: must be the base URL of a server with a /systemone route, such as "http://127.0.0.1:11434/v1" for Ollama, or set upstream.mock to true' : 'upstream.baseUrl: must be an OpenAI-compatible base URL such as "https://openrouter.ai/api/v1", or set upstream.mock to true');
   const apiKeyEnv = text(upstreamRaw.apiKeyEnv) || "UPSTREAM_API_KEY";
   if (!/^[A-Z_][A-Z0-9_]*$/.test(apiKeyEnv)) errors.push("upstream.apiKeyEnv: must be the name of an environment variable");
   const timeoutMs = upstreamRaw.timeoutMs === undefined ? 120_000 : Number(upstreamRaw.timeoutMs);
@@ -477,7 +483,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       if (raw.onStart !== undefined && typeof raw.onStart !== "boolean") errors.push("upstream.warmUp.onStart: must be true or false");
       const minutes = raw.keepWarmMinutes === undefined ? undefined : Number(raw.keepWarmMinutes);
       if (minutes !== undefined && (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 1_440)) errors.push("upstream.warmUp.keepWarmMinutes: must be a whole number from 1 to 1440");
-      if (mock || claude) errors.push("upstream.warmUp: only for a model you run (an OpenAI-compatible baseUrl, not mock or anthropic)");
+      if (mock || claude || systemOne) errors.push("upstream.warmUp: only for a chat model you run (an OpenAI-compatible baseUrl, not mock, anthropic or systemone)");
       else if (onStart || minutes !== undefined) warmUp = { onStart, ...(minutes !== undefined ? { keepWarmMinutes: minutes } : {}) };
     }
   }
@@ -640,7 +646,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   let price = { inputPerMillion: text(priceRaw.inputPerMillion), outputPerMillion: text(priceRaw.outputPerMillion), maxOutputTokens: priceRaw.maxOutputTokens };
   if (file.decision !== undefined) {
     if (file.media !== undefined) errors.push("decision: a provider sells media jobs or decisions, not both; run two providers");
-    decision = parseDecisionConfig(file.decision, errors);
+    decision = parseDecisionConfig(file.decision, errors, { systemOne });
     const perDecision = text(priceRaw.perDecision);
     const decimals = directPaymentCurrency(currency)?.decimals ?? 6;
     const perMillion = perDecisionToOutputPerMillion(perDecision);
@@ -787,7 +793,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       publicUrl,
       model,
       upstream: {
-        provider: claude ? "anthropic" : "openai-compatible",
+        provider: claude ? "anthropic" : systemOne ? "systemone" : "openai-compatible",
         ...(baseUrl ? { baseUrl } : {}),
         model: text(upstreamRaw.model) || model,
         ...(apiKey ? { apiKey } : {}),

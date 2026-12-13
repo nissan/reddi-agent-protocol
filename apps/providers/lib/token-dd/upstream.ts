@@ -43,6 +43,11 @@ export interface TokenDueDiligenceOptions {
   sources: TokenSources;
   /** How long the whole call may take, evidence and model calls together (default 270 s). */
   deadlineMs?: number;
+  /**
+   * The least `max_tokens` a call may ask for; a smaller ask is refused before any work or charge. Default
+   * MIN_MAX_TOKENS. Set it for a model that reasons before it writes, which needs far more room than its answer.
+   */
+  minMaxTokens?: number;
   now?: () => number;
 }
 
@@ -118,16 +123,21 @@ interface ModelCall {
   text: string;
   inputTokens: number;
   outputTokens: number;
+  /** The model stopped at its output limit, so the text is cut short. */
+  cutOff: boolean;
 }
+
+/** Said when a role's answer stopped at its output limit. A model that reasons before it writes spends that limit on the reasoning too. */
+const CUT_OFF = "the answer was cut off at its output limit: allow more output tokens (max_tokens) and send the mint again";
 
 /** The text and usage of one completion. A missing usage report is estimated from the text, so work is never free by omission. */
 function readCompletion(body: Record<string, unknown>, sent: string): ModelCall {
-  const choices = body.choices as Array<{ message?: { content?: unknown } }> | undefined;
+  const choices = body.choices as Array<{ message?: { content?: unknown }; finish_reason?: unknown }> | undefined;
   const content = choices?.[0]?.message?.content;
   const text = typeof content === "string" ? content : "";
   const usage = body.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
   const count = (v: unknown, fallback: number) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : fallback);
-  return { text, inputTokens: count(usage?.prompt_tokens, Math.ceil(sent.length / 4)), outputTokens: count(usage?.completion_tokens, Math.ceil(text.length / 4)) };
+  return { text, inputTokens: count(usage?.prompt_tokens, Math.ceil(sent.length / 4)), outputTokens: count(usage?.completion_tokens, Math.ceil(text.length / 4)), cutOff: choices?.[0]?.finish_reason === "length" };
 }
 
 export interface Section {
@@ -183,6 +193,7 @@ export function renderBrief(b: Brief): string {
 export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOptions): Upstream {
   const now = options.now ?? Date.now;
   const deadlineMs = options.deadlineMs ?? 270_000;
+  const minMaxTokens = Math.max(MIN_MAX_TOKENS, options.minMaxTokens ?? MIN_MAX_TOKENS);
 
   return {
     async createChatCompletion(request: UpstreamRequest): Promise<Record<string, unknown>> {
@@ -190,7 +201,7 @@ export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOption
       const asked = [...request.messages].reverse().find((m) => m.role === "user")?.content ?? "";
       const read = readRequest(asked);
       if ("problem" in read) throw new UpstreamRefusal(400, "mint_required", read.problem);
-      if (request.max_tokens < MIN_MAX_TOKENS) throw new UpstreamRefusal(400, "max_tokens_too_low", `This brief makes four model calls: allow at least ${MIN_MAX_TOKENS} output tokens (max_tokens).`);
+      if (request.max_tokens < minMaxTokens) throw new UpstreamRefusal(400, "max_tokens_too_low", `This brief makes four model calls: allow at least ${minMaxTokens} output tokens (max_tokens).`);
 
       const evidence: Evidence = await gatherEvidence(read.mint, options.sources);
       if (evidence.mint.state === "not_found") throw new UpstreamRefusal(404, "mint_not_found", "No account with this address exists on Solana mainnet.");
@@ -227,7 +238,7 @@ export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOption
           try {
             const call = await ask(role, packMessage(evidence.asset, pack));
             const findings = parseFindings(call.text);
-            if (!findings) return { role, findings: [], unavailable: "the specialist's answer was not valid findings" };
+            if (!findings) return { role, findings: [], unavailable: call.cutOff ? CUT_OFF : "the specialist's answer was not valid findings" };
             return { role, findings: checkFindings(findings, [pack], read.mint) };
           } catch (error) {
             return { role, findings: [], unavailable: error instanceof UpstreamError ? error.message : "the specialist could not be reached" };
@@ -252,7 +263,7 @@ export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOption
             }),
           );
           const parsed = parseSummary(call.text);
-          summary = parsed ? checkSummary(parsed, passed, packs) : { status: "unavailable", reason: "the composer's answer was not a valid summary" };
+          summary = parsed ? checkSummary(parsed, passed, packs) : { status: "unavailable", reason: call.cutOff ? CUT_OFF : "the composer's answer was not a valid summary" };
         } catch (error) {
           summary = { status: "unavailable", reason: error instanceof UpstreamError ? error.message : "the composer could not be reached" };
         }

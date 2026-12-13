@@ -16,7 +16,8 @@ import type { ProviderKeyResult } from "./keys.js";
 import { agentAddress, readAgentRecord } from "./registry.js";
 import { ADL_PATH, maxPerCall, providerAdlText } from "./adl.js";
 import { createBusyProbe, loadedOllamaModels, ollamaRoot } from "./busy.js";
-import type { Upstream } from "./upstream.js";
+import { createSystemOneUpstream, UpstreamError, type Upstream } from "./upstream.js";
+import { readSystemOneAnswer, systemOneQuestion } from "./decision.js";
 import { publicAddressChecks, type ReachabilityDeps } from "./reachability.js";
 import { createMediaDesk, type MediaDesk } from "./media.js";
 import { MPP_MPPX_VERSION, MPP_PAY_KIT_VERSION, mppPackagesReady } from "./mpp-charge.js";
@@ -246,6 +247,23 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
       add(typeof status === "number"
         ? { name: "Model", status: "fail", detail: `the Anthropic API answered ${model} with status ${status}`, fix: status === 401 || status === 403 ? `Set ${config.upstream.apiKeyEnv} to a valid Anthropic API key.` : "Check upstream.model is a current Claude model id." }
         : { name: "Model", status: "fail", detail: "the Anthropic API could not be reached", fix: `Check the network can reach api.anthropic.com and that ${config.upstream.apiKeyEnv} is set.` });
+    }
+  } else if (config.upstream.provider === "systemone" && config.decision?.systemOne) {
+    // One unpaid decision on a short input: the only way to know the model is there and answers this question in shape.
+    const d = config.decision;
+    const started = Date.now();
+    try {
+      const upstream = createSystemOneUpstream({ baseUrl: config.upstream.baseUrl!, apiKey: config.upstream.apiKey, timeoutMs: Math.min(config.upstream.timeoutMs, 60_000), fetchImpl: fetchImpl as never });
+      const answered = await upstream.decide!({ model: config.upstream.model, state: "Hello. This is a test input from rap-provider doctor.", question: systemOneQuestion(d) });
+      const read = readSystemOneAnswer(d, answered.answer);
+      add(read.ok
+        ? { name: "Model", status: "pass", detail: `${config.upstream.model} answered a test decision in ${Date.now() - started} ms, with probabilities, in the declared shape` }
+        : { name: "Model", status: "fail", detail: `${config.upstream.model} answered, but not with ${d.answers.kind === "boolean" ? "a probability from 0 to 1" : "a declared label and a probability for each label"}`, fix: "Check upstream.model is a System One decision model and the server's /systemone route answers as Ollama's does." });
+    } catch (error) {
+      const status = error instanceof UpstreamError ? error.status : undefined;
+      add(status !== undefined
+        ? { name: "Model", status: "fail", detail: `${config.upstream.baseUrl}/systemone answered with status ${status}`, fix: status === 404 ? "Check upstream.baseUrl ends in /v1, the server is new enough to serve /v1/systemone, and upstream.model is installed there." : status === 401 || status === 403 ? `Set ${config.upstream.apiKeyEnv} to a valid API key.` : "Check upstream.model names a decision model installed on that server." }
+        : { name: "Model", status: "fail", detail: `${config.upstream.baseUrl} could not be reached, or did not answer in time`, fix: "Check upstream.baseUrl and that the model server is running." });
     }
   } else {
     try {
