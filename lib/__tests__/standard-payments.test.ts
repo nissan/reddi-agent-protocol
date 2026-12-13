@@ -30,4 +30,11 @@ describe("standard payment labels on a listing", () => {
     expect(standardPaymentSummary(standardPaymentLabels([exact]), { decision: true })).toBe("Also takes x402 exact. These are direct payments, not RAP escrow: no judge and no rating. You pay the price of one decision; it comes back if the answer does not fit.")
     expect(standardPaymentSummary([], { decision: true })).toBe("")
   })
+  it("words a media provider's standard payments by the job, not by tokens", () => {
+    expect(standardPaymentSummary(standardPaymentLabels([exact, mpp]), { media: true })).toBe("Also takes x402 exact and MPP charge for jobs done in one call. These are direct payments, not RAP escrow: no judge and no rating. You pay the fixed maximum for a job; a shorter or smaller result is not refunded.")
+    expect(standardPaymentSummary(standardPaymentLabels([upto]), { media: true })).toMatch(/You deposit the maximum for a job and get back what the result did not use\.$/)
+    expect(standardPaymentSummary(standardPaymentLabels([exact, upto]), { media: true })).toMatch(/On x402 upto you get back what the result did not use; on the rest you pay the fixed maximum for a job\.$/)
+    expect(standardPaymentSummary(standardPaymentLabels([exact, upto]), { media: true })).not.toMatch(/token/)
+    expect(standardPaymentSummary([], { media: true })).toBe("")
+  })
 })
