@@ -1,0 +1,30 @@
+{
+  "name": "@redditech/standard-clients-harness",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Drives a Reddi Agent Protocol provider with unmodified standard x402 version 2 and MPP clients and records what happens (#1427).",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "record": "npm run build && node dist/src/cli.js --write",
+    "devnet": "npm run build && node dist/src/cli.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@redditech/provider-kit": "file:../provider-kit",
+    "@redditech/x402-solana": "file:../x402-solana",
+    "@solana/kit": "8.6.0",
+    "@solana/pay-kit": "0.15.1",
+    "@solana/web3.js": "^1.98.4",
+    "@x402/core": "2.34.0",
+    "@x402/fetch": "2.34.0",
+    "@x402/svm": "2.34.0",
+    "mppx": "0.22.14"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "typescript": "^5"
+  }
+}

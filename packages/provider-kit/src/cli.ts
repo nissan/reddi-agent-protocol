@@ -2,7 +2,7 @@
 /**
  * rap-provider: run your own paid provider on Reddi Agent Protocol.
  *
- *   rap-provider init [--wallet <address> | --new-wallet [--out <file>]] [--config provider.json]
+ *   rap-provider init [--wallet <address> | --new-wallet [--out <file>]] [--media speech|image|video] [--config provider.json]
  *   rap-provider wallet new [--out <file>] | address [--key <file>] | protect [--key <file>]
  *   rap-provider token-account [--config provider.json] [--yes] [--mainnet]
  *   rap-provider doctor [--config provider.json] [--json]
@@ -22,7 +22,8 @@ import { listingBody, publishListing, readListings, type ListingFetch } from "./
 import { AGENT_REGISTRATION_FEE_LAMPORTS, agentAddress, buildRegisterAgentInstruction, readAgentRecord } from "./registry.js";
 import { checkProviderCluster, checkTokenAccount, treasuryTokenAccount } from "@redditech/x402-solana";
 import { createAssociatedTokenAccountIdempotent } from "./budgets.js";
-import { DEFAULT_CONFIG_FILE, exampleConfig, isSolTerms, parseProviderConfig, priceSummary, SOLANA_CLI_DEFAULT_KEY, type ProviderConfig } from "./config.js";
+import { DEFAULT_CONFIG_FILE, exampleConfig, exampleMediaConfig, isSolTerms, parseProviderConfig, priceSummary, SOLANA_CLI_DEFAULT_KEY, type ProviderConfig } from "./config.js";
+import { mediaPriceText } from "./media-config.js";
 import { formatDoctor, runDoctor } from "./doctor.js";
 import { ADL_PATH, agentRegistrationUrl, providerAdl, providerAdlText, providerAgentRegistration } from "./adl.js";
 import { AGENT_REGISTRY_MIN_LAMPORTS, createAgentRegistryClient, type AgentRegistryClient } from "./agent-registry.js";
@@ -36,7 +37,8 @@ const HELP = `rap-provider: run your own paid provider on Reddi Agent Protocol
 
 Commands
   init     Write a starting provider.json (devnet, USDC, mock answers).
-           With --new-wallet it also makes the provider wallet.
+           With --new-wallet it also makes the provider wallet. With
+           --media speech|image|video it is a media provider's config.
   wallet new
            Make a new provider wallet: a key file only you can read. No
            Solana CLI needed. Prints the address, never the secret.
@@ -70,6 +72,8 @@ Options
   --config <file>    Config file. Default: provider.json
   --wallet <address> With init: the provider wallet's address.
   --new-wallet       With init: make a new provider wallet and use it.
+  --media <kind>     With init: sell speech, image or video jobs, priced by
+                     the second or the image, instead of chat.
   --out <file>       With wallet new or init --new-wallet: where to write the
                      key file. Default: ~/.config/rap/provider-wallet.json
                      (on Windows, under your user folder)
@@ -132,6 +136,18 @@ function loadConfig(args: string[], io: CliIo): ProviderConfig | undefined {
       return undefined;
     }
   }
+  // A ComfyUI media provider keeps its workflow in a file next to the config.
+  const comfy = (raw as { media?: { adapter?: { workflowFile?: unknown } } } | null)?.media?.adapter;
+  if (comfy && typeof comfy === "object" && typeof comfy.workflowFile === "string" && comfy.workflowFile.trim()) {
+    try {
+      const { workflowFile, ...rest } = comfy as { workflowFile: string };
+      const workflow: unknown = JSON.parse(readFileSync(resolve(dirname(path), workflowFile.trim()), "utf8"));
+      raw = { ...(raw as object), media: { ...(raw as { media: object }).media, adapter: { ...rest, workflow } } };
+    } catch {
+      io.err(`media.adapter.workflowFile: ${comfy.workflowFile} could not be read as JSON. Export the workflow from ComfyUI with "Export (API)" and put it next to ${path}.`);
+      return undefined;
+    }
+  }
   const parsed = parseProviderConfig(raw, io.env);
   if (!parsed.ok) {
     io.err(`${path} has ${parsed.errors.length} problem${parsed.errors.length === 1 ? "" : "s"}:\n${parsed.errors.map((e) => `  ${e}`).join("\n")}`);
@@ -159,6 +175,11 @@ export async function runCli(args: string[], io: CliIo): Promise<number> {
       io.err("Pass --wallet or --new-wallet, not both.");
       return 1;
     }
+    const mediaKind = option(args, "--media");
+    if (args.includes("--media") && mediaKind !== "speech" && mediaKind !== "image" && mediaKind !== "video") {
+      io.err("--media must be speech, image or video.");
+      return 1;
+    }
     let wallet = option(args, "--wallet") ?? "";
     let keypairPath: string | undefined;
     if (newWallet) {
@@ -167,7 +188,8 @@ export async function runCli(args: string[], io: CliIo): Promise<number> {
       wallet = made.address;
       keypairPath = made.path;
     }
-    const file = { ...exampleConfig(wallet || "YOUR_WALLET_ADDRESS"), ...(keypairPath ? { keypairPath } : {}) };
+    const example = mediaKind ? exampleMediaConfig(wallet || "YOUR_WALLET_ADDRESS", mediaKind as "speech" | "image" | "video") : exampleConfig(wallet || "YOUR_WALLET_ADDRESS");
+    const file = { ...example, ...(keypairPath ? { keypairPath } : {}) };
     if (wallet && !parseProviderConfig(file, {}).ok) {
       io.err("--wallet must be a Solana address.");
       return 1;
@@ -209,7 +231,9 @@ export async function runCli(args: string[], io: CliIo): Promise<number> {
       return 1;
     }
     const { terms } = config;
-    io.out(`${config.name} is listening on :${config.port} (${config.network}). ${priceSummary(config)}.${config.upstream.mock ? " Mock answers are ON." : ""}`);
+    io.out(config.media
+      ? `${config.name} is listening on :${config.port} (${config.network}). Selling ${config.media.kind}, ${mediaPriceText(config.media.kind, terms.price.outputPerMillion, terms.price.currency)}; results kept in ${config.media.results.dir}.${config.media.adapter.type === "mock" ? " The mock adapter is ON." : ""}`
+      : `${config.name} is listening on :${config.port} (${config.network}). ${priceSummary(config)}.${config.upstream.mock ? " Mock answers are ON." : ""}`);
     const stop = () => void started.close().then(() => process.exit(0));
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);

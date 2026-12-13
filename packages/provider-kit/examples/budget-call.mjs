@@ -48,7 +48,12 @@ const signer = (keypair) => {
   return (message) => new Uint8Array(edSign(null, Buffer.from(message), key));
 };
 const endpoint = `${providerUrl.replace(/\/+$/, "")}/v1/chat/completions`;
-const bodyOf = (n) => JSON.stringify({ messages: [{ role: "user", content: `Call ${n}: say hello in one sentence.` }], max_tokens: 200 });
+// A decision provider (decision mode) takes one short input and answers in its declared shape.
+let decision = null;
+const decisionInputs = ["WIN A FREE CRUISE!!! Click here now to claim your prize", "Hi Sam, can we move tomorrow's standup to 10am?", "URGENT: your account is locked, verify your password at this link"];
+const bodyOf = (n) => decision
+  ? JSON.stringify({ input: decisionInputs[(n - 1) % decisionInputs.length] })
+  : JSON.stringify({ messages: [{ role: "user", content: `Call ${n}: say hello in one sentence.` }], max_tokens: 200 });
 const post = (body, headers = {}) => fetch(endpoint, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
 
 // 1. Ask what the provider takes.
@@ -60,8 +65,11 @@ if (offer?.scheme !== "budget") throw new Error('the provider takes no Budgets: 
 const devnet = SOLANA_GENESIS_HASHES["solana-devnet"];
 if (offer.network !== devnet) throw new Error("this example pays on devnet only");
 if (!offer.mint) throw new Error("this example opens a token Budget; the provider is priced in SOL");
-const currency = directPaymentCurrency(quote.metered.currency);
-if (!currency?.tokenProgram) throw new Error(`unsupported currency ${quote.metered.currency}`);
+decision = quote.decision ?? null;
+const currencyName = decision?.currency ?? quote.metered?.currency;
+const currency = directPaymentCurrency(currencyName);
+if (!currency?.tokenProgram) throw new Error(`unsupported currency ${currencyName}`);
+if (decision) console.log(`A decision provider: ${decision.pricePerDecision} ${currencyName} a decision.`);
 
 const connection = new Connection(process.env.SOLANA_RPC_URL ?? "https://api.devnet.solana.com", "confirmed");
 if ((await connection.getGenesisHash()) !== devnet) throw new Error("SOLANA_RPC_URL is not a devnet endpoint");
@@ -102,7 +110,7 @@ const opened = await send(openBudgetInstruction({
 const account = await connection.getAccountInfo(budget, "confirmed");
 if (!account) throw new Error("the Budget account was not found after the open");
 const { createdSlot } = decodeBudget(account.data);
-console.log(`Budget ${budget.toBase58()} opened with ${total} base units of ${quote.metered.currency}: ${opened}`);
+console.log(`Budget ${budget.toBase58()} opened with ${total} base units of ${currencyName}: ${opened}`);
 
 // 3. The calls. The first one needs a reserve: the provider says so, and the spender signs one for it to co-sign and send.
 const named = { genesisHash: devnet, action: "call", budget, createdSlot, provider: payee };
@@ -122,8 +130,10 @@ for (let n = 1; n <= calls; n += 1) {
   }
   const text = await response.text();
   if (response.status !== 200) throw new Error(`call ${n} failed (${response.status}): ${text}`);
-  const m = JSON.parse(text).reddi.metered;
-  console.log(`Call ${n}: ${m.inputTokens} in / ${m.outputTokens} out; cost ${m.budget.cost}, slice used ${m.budget.cumulativeCost} of ${m.budget.reserved} ${m.currency}.`);
+  const reddi = JSON.parse(text).reddi;
+  const m = reddi.metered;
+  if (reddi.decision) console.log(`Call ${n}: answer ${JSON.stringify(reddi.decision.answer)} in ${reddi.decision.latencyMs} ms (${reddi.decision.attempts} attempt${reddi.decision.attempts === 1 ? "" : "s"}); cost ${m.budget.cost}, slice used ${m.budget.cumulativeCost} of ${m.budget.reserved} ${m.currency}.`);
+  else console.log(`Call ${n}: ${m.inputTokens} in / ${m.outputTokens} out; cost ${m.budget.cost}, slice used ${m.budget.cumulativeCost} of ${m.budget.reserved} ${m.currency}.`);
   const signed = JSON.parse(Buffer.from(response.headers.get("x-reddi-provider-receipt") ?? "", "base64url").toString("utf8") || "null");
   const check = verifyReddiReceiptV2(signed, { providerId: offer.payee, requestHash: sha(body), responseHash: sha(text) });
   if (!check.ok) throw new Error(`the receipt of call ${n} did not verify: ${JSON.stringify(check.errors)}`);

@@ -98,7 +98,9 @@ async function sessionDelegationHeaderValue(d, signWithPayer) {
 }
 /** Buyer side: the signature header value for one request, signed by the session key. */
 async function sessionSignatureHeaderValue(input, signWithSessionKey) {
-    const message = sessionRequestMessage({ genesisHash: input.genesisHash, action: input.action, escrow: input.escrow, sequence: input.sequence, bodyHash: sessionBodyHash(input.body) });
+    if (input.bodyHash !== undefined && (input.body !== undefined || !/^[0-9a-f]{64}$/.test(input.bodyHash)))
+        throw new Error('bodyHash must be 64 lowercase hex characters, given without body');
+    const message = sessionRequestMessage({ genesisHash: input.genesisHash, action: input.action, escrow: input.escrow, sequence: input.sequence, bodyHash: input.bodyHash ?? sessionBodyHash(input.body) });
     return Buffer.from(await signWithSessionKey(new TextEncoder().encode(message))).toString('base64');
 }
 /**

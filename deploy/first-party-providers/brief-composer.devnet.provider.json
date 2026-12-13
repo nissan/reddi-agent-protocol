@@ -1,0 +1,48 @@
+{
+  "name": "RAP Brief Composer",
+  "description": "Turns checked specialist findings into a short summary and up to three open questions, without adding any new number or claim. Send JSON: {asset, plan, sections} with the findings that passed your check. This devnet practice listing runs on a free model, so answers can be slow.",
+  "network": "solana-devnet",
+  "wallet": "REPLACE_WITH_THE_BRIEF_COMPOSER_WALLET",
+  "publicUrl": "https://REPLACE_WITH_THE_BRIEF_COMPOSER_ADDRESS",
+  "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "upstream": {
+    "provider": "openai-compatible",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "apiKeyEnv": "OPENROUTER_API_KEY",
+    "timeoutMs": 270000,
+    "mock": false
+  },
+  "price": {
+    "currency": "USDC",
+    "inputPerMillion": "0.39",
+    "outputPerMillion": "1.56",
+    "maxOutputTokens": 8000
+  },
+  "capacity": {
+    "requestsPerMinute": 6,
+    "requestsPerDay": 150,
+    "cooldownSeconds": 120
+  },
+  "sessions": {
+    "file": ".rap-provider/brief-composer/sessions.jsonl"
+  },
+  "budgets": {
+    "enabled": true,
+    "acceptedJudges": [
+      "9Zv4HWNRt5WzSjBkbmJnGPtAT7vrcG8NxTzcd2iGF576"
+    ]
+  },
+  "listing": {
+    "appUrl": "https://app.agent-protocol.reddi.tech",
+    "capabilities": {
+      "taskTypes": [
+        "research",
+        "summarisation",
+        "due-diligence"
+      ]
+    }
+  },
+  "systemPromptFile": "brief-composer.prompt.private.txt",
+  "keypairPath": "~/.config/solana/rap/brief-composer-devnet.json",
+  "replayFile": ".rap-provider/brief-composer/accepted.log"
+}

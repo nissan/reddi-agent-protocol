@@ -6,13 +6,14 @@
  * record whose terms were changed.
  */
 import { createHash, generateKeyPairSync, sign as nodeSign } from "crypto";
-import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { ComputeBudgetProgram, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { BUDGET_DISCRIMINATORS, BUDGET_FLAG_P256_SPENDER, budgetAddress, compressP256PublicKey, p256SpenderAddress } from "@redditech/x402-solana/budget";
 import { activateSpender, budgetCommitmentMessage, budgetCommitmentNonce, recordAuthorizationProblem, recordIdFor } from "@/lib/budget/custody";
 import type { SpenderSigner } from "@/lib/budget/kms";
 import { openBudgetLimits, openBudgetRoom } from "@/lib/budget/open-limits";
 import { BUDGET_DISPUTE_SLOTS, BUDGET_OPEN_SLOTS, budgetProviders } from "@/lib/budget/page";
 import {
+  BUDGET_QR_COMPUTE_UNITS,
   BUDGET_QR_FIND_GRACE_SECONDS,
   BUDGET_QR_TICKET_SECONDS,
   budgetQrAgentSecret,
@@ -148,8 +149,11 @@ describe("Budget QR: the wallet's transaction (RAP-TUT-PAY-S1)", () => {
     expect(last).toMatchObject({ isSigner: false, isWritable: false });
     expect(last.pubkey.toBase58()).toBe(ticket.reference);
     const memo = tx.instructions.find((ix) => ix.programId.equals(MEMO_PROGRAM_ID))!;
-    expect(memo.keys).toHaveLength(1);
-    expect(memo.keys[0].pubkey.equals(wallet) && memo.keys[0].isSigner).toBe(true);
+    expect(memo.keys).toHaveLength(0);
+    // The memo program's units sank the first devnet run (68,257 measured against a 60,000 limit).
+    const limit = tx.instructions.find((ix) => ix.programId.equals(ComputeBudgetProgram.programId) && ix.data[0] === 2)!;
+    expect(limit.data.readUInt32LE(1)).toBe(BUDGET_QR_COMPUTE_UNITS);
+    expect(BUDGET_QR_COMPUTE_UNITS).toBeGreaterThanOrEqual(100_000);
     expect(memo.data.toString("utf8")).not.toContain("me@example.com");
 
     const record = (await d.store.byId(built.id))!;

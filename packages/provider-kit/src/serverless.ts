@@ -85,7 +85,11 @@ export function createServerlessProvider(options: ServerlessProviderOptions): Se
   const parsed = parseProviderConfig(promptFile, options.env);
   if (!parsed.ok) return { ok: false, message: `config: ${parsed.errors.join("; ")}` };
   const config = parsed.config;
+  // Media jobs keep their files and their queue on this machine's disk, across requests.
+  if (config.media) return { ok: false, message: "media jobs are not offered on a serverless host: run the provider with rap-provider start" };
   if (config.sessions.enabled) return { ok: false, message: "sessions are not offered on a serverless host yet: set sessions.enabled to false" };
+  if (config.exact.enabled) return { ok: false, message: "standard exact payments are not offered on a serverless host yet: set payments.exact.enabled to false" };
+  if (config.mppCharge.enabled) return { ok: false, message: "MPP charge payments are not offered on a serverless host yet: set payments.mppCharge.enabled to false" };
   if (config.refundAccountsPerDay > 0) return { ok: false, message: "refundAccountSubsidy is not offered on a serverless host yet: its daily bound is counted per instance" };
   if (config.upstream.mock && config.network === "solana-mainnet-beta") return { ok: false, message: "mock answers cannot be sold on mainnet: set upstream.mock to false" };
   // A serverless host has no model of its own to call without a key: a call would be accepted and then fail.

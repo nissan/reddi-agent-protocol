@@ -41,6 +41,15 @@ export const BUDGET_QR_TICKET_SECONDS = 8 * 60;
 export const BUDGET_QR_FIND_GRACE_SECONDS = 30 * 60;
 export const BUDGET_QR_PAY_PATH = "/api/budget/v1/qr/pay";
 export const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+/**
+ * Compute limit for the phone transaction: the open (about 8,000 units) plus
+ * the memo program, which spends most of its units checking and logging the
+ * text (a devnet simulation on 13 Dec 2026 measured the memo near 60,000 units
+ * with a signer account, 68,257 for the whole transaction, so the page's
+ * 60,000 limit failed in the wallet). The memo now names no account; this
+ * limit keeps room for either.
+ */
+export const BUDGET_QR_COMPUTE_UNITS = 120_000;
 const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 
 type Env = Record<string, string | undefined>;
@@ -256,10 +265,10 @@ export async function buildBudgetQrTransaction(
   // Solana Pay: the reference, read-only, after every account the program reads (it ignores the rest).
   open.keys.push({ pubkey: new PublicKey(ticket.reference), isSigner: false, isWritable: false });
   const decimals = t.token === "SOL" ? 9 : 6;
-  const memo = new TransactionInstruction({ programId: MEMO_PROGRAM_ID, keys: [{ pubkey: t.payer, isSigner: true, isWritable: false }], data: Buffer.from(budgetQrMemo(t, decimals), "utf8") });
+  const memo = new TransactionInstruction({ programId: MEMO_PROGRAM_ID, keys: [], data: Buffer.from(budgetQrMemo(t, decimals), "utf8") });
   let transaction: string;
   try {
-    transaction = withPriority(t.payer, await input.blockhash(), [open, memo]);
+    transaction = withPriority(t.payer, await input.blockhash(), [open, memo], BUDGET_QR_COMPUTE_UNITS);
   } catch {
     return fail(503, "chain_unavailable", "The chain could not be read. Nothing was signed; try again.");
   }

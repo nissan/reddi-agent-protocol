@@ -45,7 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          PATTERN: '^(packages/(x402-solana|rap-mcp-bridge|openrouter-specialists|eliza-plugin-x402|sendai-x402|per-client|provider-kit|agent-protocol)/|supabase/migrations/[^/]*provider_kit[^/]*\.sql$|\.github/workflows/package-tests\.yml$)'
+          PATTERN: '^(packages/(x402-solana|rap-mcp-bridge|openrouter-specialists|eliza-plugin-x402|sendai-x402|per-client|provider-kit|agent-protocol|standard-clients-harness)/|supabase/migrations/[^/]*provider_kit[^/]*\.sql$|\.github/workflows/package-tests\.yml$)'
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -64,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [x402-solana, rap-mcp-bridge, openrouter-specialists, eliza-plugin-x402, sendai-x402, per-client, provider-kit]
+        package: [x402-solana, rap-mcp-bridge, openrouter-specialists, eliza-plugin-x402, sendai-x402, per-client, provider-kit, standard-clients-harness]
 
     steps:
       - name: Checkout
@@ -89,9 +89,18 @@ jobs:
       # The provider kit also loads the committed agent-protocol dist/ through a
       # file: dependency, which needs that package's own runtime dependencies.
       - name: Install the shared agent-protocol package's dependencies
-        if: matrix.package == 'provider-kit'
+        if: matrix.package == 'provider-kit' || matrix.package == 'standard-clients-harness'
         working-directory: packages/agent-protocol
         run: npm ci --omit=dev
+
+      # The standard clients harness (#1427) drives the kit's own handler and uses
+      # the kit's test fixtures, so it needs the kit built (TypeScript only).
+      - name: Install and build the provider kit
+        if: matrix.package == 'standard-clients-harness'
+        working-directory: packages/provider-kit
+        run: |
+          npm ci
+          npx tsc -p tsconfig.json
 
       - name: Install dependencies
         working-directory: packages/${{ matrix.package }}
