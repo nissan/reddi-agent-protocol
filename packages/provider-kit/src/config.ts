@@ -58,6 +58,7 @@ export const DEFAULT_CONFIG_FILE = "provider.json";
 export const DEFAULT_REPLAY_FILE = ".rap-provider/accepted-escrows.log";
 export const DEFAULT_SESSION_FILE = ".rap-provider/sessions.jsonl";
 export const DEFAULT_BUDGET_FILE = ".rap-provider/budgets.jsonl";
+export const DEFAULT_EXACT_FILE = ".rap-provider/exact-payments.jsonl";
 /** Slots in a minute at 400 ms a slot. */
 const SLOTS_PER_MINUTE = 150n;
 export const DEFAULT_PORT = 8787;
@@ -260,6 +261,19 @@ export interface ProviderConfigFile {
    * token accounts it creates in a day, at about 0.002 SOL each and not
    * returned, when a payer closed its own before a payout (default 3).
    */
+  /**
+   * Other ways to be paid, each off unless switched on. `exact` is the
+   * standard x402 `exact` scheme: a buyer with an unmodified x402 client pays
+   * a fixed price for one call (its input plus its output limit, at list
+   * price) by plain transfer, the RAP fee goes to the treasury in the same
+   * transaction, and this provider pays that transaction's network fee. It is
+   * not RAP escrow: unused tokens are not refunded, and there is no judge or
+   * rating. USDC chat providers only. `maxFailedSettlesPerHour` (default 20)
+   * withdraws the offer for the rest of an hour once that many sponsored
+   * transactions failed in it; `file` records payments taken, so one taken and
+   * not served is refunded at the next start.
+   */
+  payments?: { exact?: { enabled?: boolean; maxFailedSettlesPerHour?: number; file?: string } };
   budgets?: { enabled?: boolean; minReservation?: string; reserveCalls?: number; acceptedJudges?: string[]; minOpenMinutes?: number; file?: string; maxReservesPerHour?: number; maxPriorityFeeLamports?: number; maxFrontedRent?: string; maxPayerAccountsPerDay?: number };
   /**
    * The Solana Agent Registry (ERC-8004 on Solana). `asset` is this provider's
@@ -320,6 +334,8 @@ export interface ProviderConfig {
   replayFile: string;
   sessions: { enabled: boolean; idleMs: number; file: string };
   budgets: { enabled: boolean; minReservationBaseUnits: bigint; reserveCalls: number; acceptedJudges: PublicKey[]; minOpenSlots: bigint; file: string; maxReservesPerHour: number; maxPriorityFeeLamports: bigint; maxFrontedRentLamports: bigint; maxPayerAccountsPerDay: number };
+  /** Standard x402 `exact` payments (`payments.exact`). Off unless switched on. */
+  exact: { enabled: boolean; maxFailedSettlesPerHour: number; file: string };
   /** Exact browser origins allowed to call the provider. Empty: none. */
   cors: { allowOrigins: string[] };
   port: number;
@@ -680,6 +696,20 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
     if (typeof judge === "string" && isAddress(judge.trim())) acceptedJudges.push(new PublicKey(judge.trim()));
     else errors.push(`budgets.acceptedJudges: ${String(judge)} is not an address`);
   }
+  const paymentsRaw = file.payments === undefined ? {} : isRecord(file.payments) ? file.payments : undefined;
+  if (!paymentsRaw) errors.push("payments: must be an object");
+  const exactRaw = paymentsRaw?.exact === undefined ? {} : isRecord(paymentsRaw.exact) ? paymentsRaw.exact : undefined;
+  if (!exactRaw) errors.push("payments.exact: must be an object");
+  if (exactRaw?.enabled !== undefined && typeof exactRaw.enabled !== "boolean") errors.push("payments.exact.enabled: must be true or false");
+  const exactEnabled = exactRaw?.enabled === true;
+  const maxFailedSettlesPerHour = exactRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(exactRaw.maxFailedSettlesPerHour);
+  if (!Number.isSafeInteger(maxFailedSettlesPerHour) || maxFailedSettlesPerHour < 1 || maxFailedSettlesPerHour > 1_000) errors.push("payments.exact.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
+  if (exactEnabled) {
+    // A plain transfer in USDC for a chat call. The other kinds of provider are paid in ways this rail does not carry yet.
+    if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.exact.enabled: standard exact payments are in USDC only for now");
+    if (file.media !== undefined) errors.push("payments.exact.enabled: a media provider does not take standard exact payments yet");
+    if (file.decision !== undefined) errors.push("payments.exact.enabled: a decision provider does not take standard exact payments yet");
+  }
   const corsRaw = file.cors === undefined ? {} : isRecord(file.cors) ? file.cors : undefined;
   if (!corsRaw) errors.push("cors: must be an object");
   const originsRaw = corsRaw?.allowOrigins === undefined ? [] : corsRaw.allowOrigins;
@@ -741,6 +771,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       replayFile: text(file.replayFile) || DEFAULT_REPLAY_FILE,
       sessions: { enabled: sessionsEnabled, idleMs: idleSeconds * 1_000, file: text(sessionsRaw?.file) || DEFAULT_SESSION_FILE },
       budgets: { enabled: budgetsRaw?.enabled === true, minReservationBaseUnits, reserveCalls, acceptedJudges, minOpenSlots: BigInt(minOpenMinutes) * SLOTS_PER_MINUTE, file: text(budgetsRaw?.file) || DEFAULT_BUDGET_FILE, maxReservesPerHour, maxPriorityFeeLamports: BigInt(maxPriorityFeeLamports), maxFrontedRentLamports, maxPayerAccountsPerDay },
+      exact: { enabled: exactEnabled, maxFailedSettlesPerHour, file: text(exactRaw?.file) || DEFAULT_EXACT_FILE },
       cors: { allowOrigins },
       port,
     },

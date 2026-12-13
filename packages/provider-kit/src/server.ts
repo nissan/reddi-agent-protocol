@@ -5,6 +5,8 @@ import { Readable } from "node:stream";
 import { createProviderChain, type ProviderChain } from "./chain.js";
 import { tokenTerms, type ProviderConfig } from "./config.js";
 import { createProviderHandler } from "./handler.js";
+import { FileExactJournal, referenceExactSettler, type ExactSettler } from "./exact.js";
+import { SOLANA_GENESIS_HASHES, solanaCaip2 } from "@redditech/x402-solana";
 import { loadProviderKey } from "./keys.js";
 import { FileReplayStore } from "./replay.js";
 import { FileSessionStore } from "./sessions.js";
@@ -118,7 +120,24 @@ export async function startProvider(config: ProviderConfig, options: { log?: (ev
     replayStore.close();
     return { ok: false, message: error instanceof Error ? `media: ${error.message}` : "the media results folder could not be opened" };
   }
-  const handler = createProviderHandler(config, { chain, upstream: media?.upstream ?? upstreamFor(config), ...(media ? { media } : {}), replayStore, pendingSettles, ...(sessions ? { sessions } : {}), ...(budgetSlices ? { budgetSlices } : {}), signMessage: key.key.signMessage, log: options.log });
+  // Standard x402 `exact` payments, only when switched on: the reference facilitator runs here with this wallet as fee payer.
+  let exact: { settler: ExactSettler; journal: FileExactJournal } | undefined;
+  if (config.exact.enabled) {
+    try {
+      const journal = new FileExactJournal(config.exact.file);
+      const settler = await referenceExactSettler({ secretKey: key.key.keypair.secretKey, rpcUrl: config.rpcUrl, caip2: solanaCaip2(config.genesisHash ?? SOLANA_GENESIS_HASHES[config.network]) });
+      exact = { settler, journal };
+    } catch (error) {
+      sessionStore?.close();
+      budgetSlices?.close();
+      pendingSettles.close();
+      replayStore.close();
+      return { ok: false, message: error instanceof Error ? `payments.exact: ${error.message}` : "standard exact payments could not be set up" };
+    }
+  }
+  const handler = createProviderHandler(config, { chain, upstream: media?.upstream ?? upstreamFor(config), ...(media ? { media } : {}), replayStore, pendingSettles, ...(sessions ? { sessions } : {}), ...(budgetSlices ? { budgetSlices } : {}), ...(exact ? { exact: exact.settler, exactJournal: exact.journal } : {}), signMessage: key.key.signMessage, log: options.log });
+  // An exact payment taken before a stop and never answered goes back to its payer.
+  if (exact) void handler.refundUnservedExact().then((done) => { if (done.length > 0) options.log?.({ event: "exact_unserved_refunds", done }); }).catch(() => undefined);
   const server = serve(handler, config.publicUrl);
   // Settles idle sessions, closing ones, and any near its refund window, including those restored above,
   // and looks again at single-call settles whose outcome was not known.
@@ -126,7 +145,7 @@ export async function startProvider(config: ProviderConfig, options: { log?: (ev
   const sweep = setInterval(() => {
     if (sweeping) return;
     sweeping = true;
-    Promise.all([handler.settleDueSessions().catch(() => undefined), handler.settleDueBudgets().catch(() => undefined)]).finally(() => {
+    Promise.all([handler.settleDueSessions().catch(() => undefined), handler.settleDueBudgets().catch(() => undefined), handler.reconcileExact().catch(() => undefined)]).finally(() => {
       sweeping = false;
     });
   }, SESSION_SWEEP_MS);

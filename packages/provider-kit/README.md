@@ -387,6 +387,26 @@ Your 402 also carries the standard x402 version 2 header `PAYMENT-REQUIRED`. It 
 
 A standard client with no RAP scheme still cannot pay you: `rap-escrow` is the only scheme offered. Direct `exact` payments and MPP are separate work.
 
+## Standard exact payments (optional)
+
+A buyer whose agent has only the standard x402 client, with nothing from RAP installed, can pay you too. Switch it on in `provider.json`:
+
+```json
+"payments": { "exact": { "enabled": true } }
+```
+
+Your 402 then offers a second way to pay after RAP escrow: the standard `exact` scheme. It is a plain USDC transfer of a fixed price for the call, worked out as the request's input plus its output limit at your list price. The RAP fee goes to the treasury in the same transaction as a split, at the same rate as on escrow.
+
+How a call goes: the buyer's client signs the transfer, your provider checks it with the reference verifier from `@x402/svm`, signs as fee payer, sends it and waits for it to land, and only then runs the model. If the model fails after the payment landed, the whole amount is sent back. If a payment was sent and not seen to land in time, the call does not run, the provider keeps checking, and it sends the amount back if the payment did land.
+
+What to know before you switch it on:
+
+- **It is not RAP escrow.** Unused tokens are not refunded, and there is no judge and no rating on these calls. The offer, your provider's metadata and the receipt all say so, and the receipt names the payment as `direct`.
+- **You pay the network fee** of each payment (about 0.00001 SOL), so keep SOL in the provider wallet. `maxFailedSettlesPerHour` (default 20) withdraws the offer for the rest of an hour once that many sponsored transactions failed in it.
+- **You bear the fee on a refund.** A refund returns the full amount from your token account; the fee leg already went to the treasury.
+- **USDC chat providers only for now.** Not SOL, not decision or media providers, not serverless hosts.
+- Payments taken are written to `.rap-provider/exact-payments.jsonl` (`payments.exact.file`) before the model runs. A payment taken just before a stop is sent back at the next start. A refund that could not be sent, or a payment never seen to land before a stop, is logged with `alert: true` for you to settle by hand: the kit does not send money on a guess.
+
 ## Sessions: several calls, one settle
 
 An agent that makes many small calls to you can lock one escrow and use it for all of them, so it pays one lock and you send one settle. The buyer sends the same `x402-payment` header on every call, plus `x402-session-sequence: 1`, `2`, `3` and so on.
