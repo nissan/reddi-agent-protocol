@@ -105,6 +105,13 @@ type Env = Record<string, string | undefined>;
 
 const DEVNET_RPC_URL = "https://api.devnet.solana.com";
 
+/**
+ * The least output room a devnet due-diligence call may ask for. The free devnet model reasons before it writes: on
+ * 13 Dec 2026 a call with max_tokens 8000 cut every specialist off mid-answer and was charged for an empty brief,
+ * and the same call with 24000 used 17,890 and returned 16 checked findings. A smaller ask is refused uncharged.
+ */
+export const DEVNET_DUE_DILIGENCE_MIN_MAX_TOKENS = 24_000;
+
 /** A slot's block time in ms, from the RPC. Throws when the slot has none, so the call is refused rather than priced on a guess. */
 export function rpcBlockTime(rpcUrl: string, fetchImpl: typeof fetch = fetch) {
   return async (slot: bigint): Promise<number> => {
@@ -183,6 +190,7 @@ export function loadProvider(name: ProviderName, env: Env, pool: () => PgPool | 
     dueDiligence = createTokenDueDiligenceUpstream({
       model: test?.model ?? upstreamFor(parsed.config),
       prompts,
+      ...(net === "devnet" ? { minMaxTokens: Math.min(DEVNET_DUE_DILIGENCE_MIN_MAX_TOKENS, parsed.config.terms.maxOutputTokens) } : {}),
       // Evidence is always read from Solana mainnet, whichever network the provider is paid on.
       sources: test?.tokenSources ?? new HttpTokenSources({ rpcUrl: env.TOKEN_DD_RPC_URL?.trim() || PUBLIC_MAINNET_RPC, ...(env.JUPITER_API_KEY?.trim() ? { jupiterApiKey: env.JUPITER_API_KEY.trim() } : {}) }),
     });
