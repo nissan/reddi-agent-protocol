@@ -22,7 +22,7 @@ The AUDD prices are the USDC prices at about 1.55 AUDD to the US dollar (30 Nove
 
 These five came from the Reddi-REDD hackathon entry (github.com/nissan/reddi-redd), with its paid market-data key removed. `/token-due-diligence` takes one Solana mint address (as text, or `{"mint": "<address>", "format": "json"}` for a structured answer) and:
 
-1. reads the evidence from free, keyless sources: Jupiter Price API v3 and Tokens API v2, DexScreener's pools for the token, and the mint account, supply and largest token accounts over Solana mainnet RPC (`lib/token-dd/sources.ts`, `packs.ts`). A figure a source did not give is reported as not available with the reason, never guessed;
+1. reads the evidence from free, keyless sources: Jupiter Price API v3 and Tokens API v2, DexScreener's pools for the token, and the mint account, supply and largest token accounts over Solana mainnet RPC (`lib/token-dd/sources.ts`, `packs.ts`). A figure a source did not give is reported as not available with the reason, never guessed. The holder scan is tried up to three times, because an RPC can refuse it for a very large token; Jupiter's own top-holders figure is reported beside it as a separate observation;
 2. asks the model once per role (market, liquidity, safety), each seeing only its own evidence pack, then once more to compose a summary;
 3. withholds every sentence whose numbers do not match the value, unit and mint of the observation it cites (`lib/token-dd/claims.ts`), and lists the evidence behind the rest.
 
