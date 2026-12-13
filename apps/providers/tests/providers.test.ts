@@ -61,16 +61,19 @@ const AUDD_NAMES = ["humaniser-audd", "writing-style-audd", "script-writer-audd"
 const SOL_NAMES = ["humaniser-sol", "writing-style-sol", "script-writer-sol"] as const;
 const isAudd = (name: ProviderName) => (AUDD_NAMES as readonly string[]).includes(name);
 const isSol = (name: ProviderName) => (SOL_NAMES as readonly string[]).includes(name);
+// Ported from Reddi-REDD: devnet only for now, on free models.
+const TOKEN_NAMES = ["token-market", "token-liquidity", "token-safety", "brief-composer", "token-due-diligence"] as const;
+const isToken = (name: ProviderName) => (TOKEN_NAMES as readonly string[]).includes(name);
 
 test("only the first-party providers and their AUDD and SOL instances are providers", () => {
-  assert.deepEqual(Object.keys(PROVIDERS), ["humaniser", "writing-style", "script-writer", ...AUDD_NAMES, ...SOL_NAMES, "code-review", "build-plan", "research", "cost-estimate"]);
+  assert.deepEqual(Object.keys(PROVIDERS), ["humaniser", "writing-style", "script-writer", ...AUDD_NAMES, ...SOL_NAMES, "code-review", "build-plan", "research", "cost-estimate", ...TOKEN_NAMES]);
   assert.equal(isProviderName("humaniser"), true);
   assert.equal(isProviderName("api"), false);
   assert.equal(isProviderName("constructor"), false);
   assert.equal(isProviderName("__proto__"), false);
 });
 
-for (const name of (Object.keys(PROVIDERS) as ProviderName[]).filter((n) => !isAudd(n) && !isSol(n))) {
+for (const name of (Object.keys(PROVIDERS) as ProviderName[]).filter((n) => !isAudd(n) && !isSol(n) && !isToken(n))) {
   test(`${name} starts on devnet by default, at its own path, and on mainnet only when asked`, () => {
     const devnet = loadProvider(name, env(name), () => pool);
     assert.ok(devnet.ok, devnet.ok ? "" : devnet.message);

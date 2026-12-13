@@ -31,7 +31,9 @@
  * Budget-paid calls go through the launch Budget bonus (lib/launch-bonus.ts),
  * which stays off until LAUNCH_BONUS_STARTS_AT is set.
  */
-import { createServerlessProvider, type PgPool, type ProviderConfigFile, type ServerlessProvider } from "@redditech/provider-kit";
+import { createServerlessProvider, parseProviderConfig, upstreamFor, type PgPool, type ProviderConfigFile, type ServerlessProvider, type Upstream } from "@redditech/provider-kit";
+import { HttpTokenSources, PUBLIC_MAINNET_RPC, type TokenSources } from "./token-dd/sources.ts";
+import { createTokenDueDiligenceUpstream, type PromptName } from "./token-dd/upstream.ts";
 import { launchBonusHooks, launchBonusSettings, PostgresLaunchBonusStore } from "./launch-bonus.ts";
 import humaniserDevnet from "../../../deploy/first-party-providers/humaniser.devnet.provider.json" with { type: "json" };
 import humaniserMainnet from "../../../deploy/first-party-providers/humaniser.mainnet.provider.json" with { type: "json" };
@@ -47,6 +49,11 @@ import researchDevnet from "../../../deploy/first-party-providers/research.devne
 import researchMainnet from "../../../deploy/first-party-providers/research.mainnet.provider.json" with { type: "json" };
 import costEstimateDevnet from "../../../deploy/first-party-providers/cost-estimate.devnet.provider.json" with { type: "json" };
 import costEstimateMainnet from "../../../deploy/first-party-providers/cost-estimate.mainnet.provider.json" with { type: "json" };
+import tokenMarketDevnet from "../../../deploy/first-party-providers/token-market.devnet.provider.json" with { type: "json" };
+import tokenLiquidityDevnet from "../../../deploy/first-party-providers/token-liquidity.devnet.provider.json" with { type: "json" };
+import tokenSafetyDevnet from "../../../deploy/first-party-providers/token-safety.devnet.provider.json" with { type: "json" };
+import briefComposerDevnet from "../../../deploy/first-party-providers/brief-composer.devnet.provider.json" with { type: "json" };
+import tokenDueDiligenceDevnet from "../../../deploy/first-party-providers/token-due-diligence.devnet.provider.json" with { type: "json" };
 import humaniserAuddMainnet from "../../../deploy/first-party-providers/humaniser-audd.mainnet.provider.json" with { type: "json" };
 import writingStyleAuddMainnet from "../../../deploy/first-party-providers/writing-style-audd.mainnet.provider.json" with { type: "json" };
 import scriptWriterAuddMainnet from "../../../deploy/first-party-providers/script-writer-audd.mainnet.provider.json" with { type: "json" };
@@ -54,7 +61,21 @@ import humaniserSolMainnet from "../../../deploy/first-party-providers/humaniser
 import writingStyleSolMainnet from "../../../deploy/first-party-providers/writing-style-sol.mainnet.provider.json" with { type: "json" };
 import scriptWriterSolMainnet from "../../../deploy/first-party-providers/script-writer-sol.mainnet.provider.json" with { type: "json" };
 
-type Entry = { prefix: string; promptPrefix?: string; devnet?: unknown; mainnet: unknown };
+/**
+ * `freeModelOnDevnet`: the devnet listing must name a free model (an id ending
+ * in ":free"), so devnet, where nothing is earned, can never spend on a model.
+ * `dueDiligence`: the provider is the token due-diligence orchestrator
+ * (lib/token-dd): it has no prompt of its own and uses the four role prompts.
+ */
+type Entry = { prefix: string; promptPrefix?: string; devnet?: unknown; mainnet?: unknown; freeModelOnDevnet?: true; dueDiligence?: true };
+
+/** The role prompts the due-diligence provider sends, by the provider whose prompt each is. */
+const DUE_DILIGENCE_PROMPTS: Record<PromptName, string> = {
+  market: "TOKEN_MARKET_PROMPT",
+  liquidity: "TOKEN_LIQUIDITY_PROMPT",
+  safety: "TOKEN_SAFETY_PROMPT",
+  composer: "BRIEF_COMPOSER_PROMPT",
+};
 
 export const PROVIDERS = {
   humaniser: { prefix: "HUMANISER", devnet: humaniserDevnet, mainnet: humaniserMainnet },
@@ -70,6 +91,12 @@ export const PROVIDERS = {
   "build-plan": { prefix: "BUILD_PLAN", devnet: buildPlanDevnet, mainnet: buildPlanMainnet },
   research: { prefix: "RESEARCH", devnet: researchDevnet, mainnet: researchMainnet },
   "cost-estimate": { prefix: "COST_ESTIMATE", devnet: costEstimateDevnet, mainnet: costEstimateMainnet },
+  // Ported from Reddi-REDD (13 Dec 2026). Devnet only until their mainnet model rates are read and priced at cost x 1.30.
+  "token-market": { prefix: "TOKEN_MARKET", devnet: tokenMarketDevnet, freeModelOnDevnet: true },
+  "token-liquidity": { prefix: "TOKEN_LIQUIDITY", devnet: tokenLiquidityDevnet, freeModelOnDevnet: true },
+  "token-safety": { prefix: "TOKEN_SAFETY", devnet: tokenSafetyDevnet, freeModelOnDevnet: true },
+  "brief-composer": { prefix: "BRIEF_COMPOSER", devnet: briefComposerDevnet, freeModelOnDevnet: true },
+  "token-due-diligence": { prefix: "TOKEN_DUE_DILIGENCE", devnet: tokenDueDiligenceDevnet, freeModelOnDevnet: true, dueDiligence: true },
 } as const satisfies Record<string, Entry>;
 
 export type ProviderName = keyof typeof PROVIDERS;
@@ -114,14 +141,17 @@ function origin(env: Env): string | undefined {
 }
 
 /** One provider, built from its reviewed config and this deployment's environment. */
-export function loadProvider(name: ProviderName, env: Env, pool: () => PgPool | undefined, log?: (event: Record<string, unknown>) => void): Loaded {
+export function loadProvider(name: ProviderName, env: Env, pool: () => PgPool | undefined, log?: (event: Record<string, unknown>) => void, test?: { tokenSources?: TokenSources; model?: Upstream }): Loaded {
   const net = network(env);
   if (!net) return { ok: false, message: 'PROVIDERS_NETWORK must be "devnet" or "mainnet"' };
   const base = origin(env);
   if (!base) return { ok: false, message: "PROVIDERS_PUBLIC_ORIGIN must be an https origin, such as https://providers.example.com" };
   const entry: Entry = PROVIDERS[name];
   const reviewedConfig = entry[net];
-  if (!reviewedConfig) return { ok: false, message: `${name} serves mainnet only` };
+  if (!reviewedConfig) return { ok: false, message: `${name} serves ${net === "devnet" ? "mainnet" : "devnet"} only` };
+  if (net === "devnet" && entry.freeModelOnDevnet && !String((reviewedConfig as { model?: unknown }).model ?? "").endsWith(":free")) {
+    return { ok: false, message: `${name} must name a free model on devnet (an id ending in ":free")` };
+  }
   const wallet = env[`${entry.prefix}_WALLET`]?.trim();
   if (!wallet) return { ok: false, message: `${entry.prefix}_WALLET is not set` };
   const db = pool();
@@ -131,12 +161,32 @@ export function loadProvider(name: ProviderName, env: Env, pool: () => PgPool | 
   const { keypairPath: _k, replayFile: _r, systemPromptFile: _s, ...reviewed } = reviewedConfig as ProviderConfigFile & Record<string, unknown>;
   const agentAsset = env[`${entry.prefix}_SOLANA_AGENT_ASSET`]?.trim();
   const reviewedRegistry = (reviewed as { solanaAgentRegistry?: Record<string, unknown> }).solanaAgentRegistry;
-  const file = {
+  let file = {
     ...reviewed,
     wallet,
     publicUrl: `${base}/${name}`,
     ...(agentAsset ? { solanaAgentRegistry: { ...reviewedRegistry, asset: agentAsset } } : {}),
   } as ProviderConfigFile;
+  let dueDiligence: Upstream | undefined;
+  if (entry.dueDiligence) {
+    const prompts = {} as Record<PromptName, string>;
+    for (const [role, variable] of Object.entries(DUE_DILIGENCE_PROMPTS) as [PromptName, string][]) {
+      const prompt = env[variable]?.trim();
+      if (!prompt) return { ok: false, message: `no system prompt is set: put it in ${variable}` };
+      prompts[role] = prompt;
+    }
+    // The four prompts are what the model is sent, so they are the listing's system prompt: the quote prices them in.
+    file = { ...file, systemPrompt: (Object.keys(DUE_DILIGENCE_PROMPTS) as PromptName[]).map((role) => prompts[role]).join("\n\n") };
+    const parsed = parseProviderConfig(file, env);
+    if (!parsed.ok) return { ok: false, message: `config: ${parsed.errors.join("; ")}` };
+    if (!test?.model && !parsed.config.upstream.mock && !parsed.config.upstream.apiKey) return { ok: false, message: `no model key is set: put it in ${parsed.config.upstream.apiKeyEnv}` };
+    dueDiligence = createTokenDueDiligenceUpstream({
+      model: test?.model ?? upstreamFor(parsed.config),
+      prompts,
+      // Evidence is always read from Solana mainnet, whichever network the provider is paid on.
+      sources: test?.tokenSources ?? new HttpTokenSources({ rpcUrl: env.TOKEN_DD_RPC_URL?.trim() || PUBLIC_MAINNET_RPC, ...(env.JUPITER_API_KEY?.trim() ? { jupiterApiKey: env.JUPITER_API_KEY.trim() } : {}) }),
+    });
+  }
   // One project, several providers: never let a project-wide asset name them all.
   const { RAP_SOLANA_AGENT_ASSET: _shared, ...providerEnv } = env;
   const bonusSettings = launchBonusSettings(env);
@@ -154,7 +204,7 @@ export function loadProvider(name: ProviderName, env: Env, pool: () => PgPool | 
     budgetCallPricingVoided: bonus.budgetCallPricingVoided,
     onBudgetDone: bonus.onBudgetDone,
     keyEnv: `${entry.prefix}_KEYPAIR`,
-    promptEnv: `${entry.promptPrefix ?? entry.prefix}_PROMPT`,
+    ...(dueDiligence ? { upstream: dueDiligence } : { promptEnv: `${entry.promptPrefix ?? entry.prefix}_PROMPT` }),
     basePath: `/${name}`,
     ...(log ? { log } : {}),
   });
