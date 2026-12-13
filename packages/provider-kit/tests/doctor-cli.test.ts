@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { SOLANA_GENESIS_HASHES } from "@redditech/x402-solana";
 import { runCli } from "../src/cli.js";
@@ -103,7 +103,7 @@ test("standard payments: nothing is added while they are off, and each thing the
   assert.match(packages.fix!, /npm install @solana\/pay-kit@0\.15\.1 mppx@0\.22\.14/);
 
   // The record file cannot be written: a paid call that was not served could not be refunded after a restart.
-  const noDisk = await run({ payments: { exact: { enabled: true, file: "/nowhere/exact.jsonl" } } }, { canWrite: (directory) => directory !== "/nowhere" });
+  const noDisk = await run({ payments: { exact: { enabled: true, file: "/nowhere/exact.jsonl" } } }, { canWrite: (directory) => directory !== dirname(resolve("/nowhere/exact.jsonl")) });
   assert.deepEqual([statusOf(noDisk, "Standard payment record"), statusOf(noDisk, "Payment memory"), noDisk.ok], ["fail", "pass", false]);
 
   // A frozen token account with a recovery account ready is a warning for escrow payouts, and a failure for standard payments.
