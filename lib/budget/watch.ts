@@ -520,17 +520,25 @@ export const PENDING_PURGE_PER_PASS = 200;
  * Keeps the pending list, which the incident step reads, short. Returns how
  * many were closed.
  */
-export async function purgeExpiredPending(deps: Pick<WatchDeps, "store">, nowMs: number): Promise<number> {
+export async function purgeExpiredPending(deps: Pick<WatchDeps, "store" | "network">, nowMs: number): Promise<number> {
+  const result = await cleanupPending(deps, nowMs);
+  if (result.failed) throw new Error("pending_cleanup_failed");
+  return result.closed;
+}
+
+async function cleanupPending(deps: Pick<WatchDeps, "store" | "network">, nowMs: number) {
   const nowS = Math.floor(nowMs / 1000);
   const expired = (await deps.store.withStatus(["pending"]))
+    .filter((r) => !deps.network || r.network === deps.network)
     .filter((r) => r.authorization !== undefined && r.authorization.issuedAt + PENDING_MAX_AGE_SECONDS < nowS)
     .slice(0, PENDING_PURGE_PER_PASS);
   let closed = 0;
   for (const record of expired) {
-    const written = await deps.store.update({ ...record, status: "closed", frozenReason: "never activated", version: record.version + 1 });
+    const written = await deps.store.update({ ...record, status: "closed", frozenReason: "never activated", version: record.version + 1 }).catch(() => undefined);
+    if (!written || (!written.ok && written.code !== "conflict")) return { closed, failed: true };
     if (written.ok) closed += 1;
   }
-  return closed;
+  return { closed, failed: false };
 }
 
 /**
@@ -539,7 +547,7 @@ export async function purgeExpiredPending(deps: Pick<WatchDeps, "store">, nowMs:
  * pass that watched every Budget without an error is recorded as the last
  * good pass, and the operator is told when the one before it is stale.
  */
-export async function watchBudgets(deps: WatchDeps): Promise<WatchReport[] & { complete?: boolean; operatorAlertsUndelivered?: boolean; expiredPending?: number }> {
+export async function watchBudgets(deps: WatchDeps): Promise<WatchReport[] & { complete?: boolean; operatorAlertsUndelivered?: boolean; expiredPending?: number; passError?: string }> {
   const nowMs = deps.nowMs ?? Date.now();
   const records = (await deps.store.withStatus(["open", "frozen", "closing"])).filter((r) => !deps.network || r.network === deps.network).sort((a, b) => (a.watchedAt ?? "").localeCompare(b.watchedAt ?? ""));
   let slot: bigint;
@@ -573,11 +581,15 @@ export async function watchBudgets(deps: WatchDeps): Promise<WatchReport[] & { c
   if (gone.length > 1) {
     await sendBudgetAlert({ audience: "operator", kind: "budget_unreadable", subject: `${gone.length} Budget records were closed in one pass because their accounts are gone`, text: `The watcher marked ${gone.length} Budgets closed this pass because their accounts were missing on two finalized reads: ${gone.map((r) => r.budget).join(", ")}. If they were not really closed, the RPC is misreading the chain: check it, then reopen the records by hand.`, detail: { budgets: gone.map((r) => r.budget) } }, undefined, deps);
   }
-  const expiredPending = await purgeExpiredPending(deps, nowMs).catch(() => 0);
+  const cleanup = await cleanupPending(deps, nowMs).catch(() => ({ closed: 0, failed: true }));
+  let passError = cleanup.failed ? "pending_cleanup_failed" : undefined;
   // Operator alerts no channel took, from anywhere in the relay (freeze, ceiling, refused signs, this pass's own...),
   // go again last. A pass is good only when they all got through.
   const operatorLeft = deps.operatorQueue === false ? 0 : await resendOperatorAlerts(deps).catch(() => -1);
   const operatorAlertsUndelivered = operatorLeft !== 0;
-  if (complete && !operatorAlertsUndelivered && reports.every((r) => !r.error)) await deps.store.markWatched(new Date(nowMs).toISOString(), deps.network);
-  return Object.assign(reports, { complete, operatorAlertsUndelivered, expiredPending });
+  if (complete && !passError && !operatorAlertsUndelivered && reports.every((r) => !r.error)) {
+    const saved = await deps.store.markWatched(new Date(nowMs).toISOString(), deps.network).catch(() => false);
+    if (!saved) passError = "heartbeat_write_failed";
+  }
+  return Object.assign(reports, { complete: complete && !passError, operatorAlertsUndelivered, expiredPending: cleanup.closed, passError });
 }
