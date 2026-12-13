@@ -242,7 +242,7 @@ function systemOneAnswerSchema(answers: DecisionAnswers, asked: SystemOneDecisio
       required: ["answer", "confidence", "probabilities"],
       properties: {
         answer: { enum: answers.labels, description: `The model's choice. Question: ${asked.question}` },
-        confidence: probability("The model's probability for the answer it chose. Reported by the model, not checked."),
+        confidence: probability("The model's own confidence in its choice, from 0 to 1. Some models report the chosen label's probability here, others a separate measure. Not checked."),
         probabilities: {
           type: "object",
           additionalProperties: false,
@@ -460,7 +460,7 @@ export function decisionMetadata(decision: DecisionConfig, pricePerDecision: str
           systemOne: {
             question: decision.systemOne.question,
             descriptions: decision.systemOne.descriptions,
-            returns: a.kind === "labels" ? "a probability for each label, and the confidence of the chosen one" : "the probability that the answer is true",
+            returns: a.kind === "labels" ? "a probability for each label, and the model's own confidence in its choice" : "the probability that the answer is true",
             ...(decision.systemOne.threshold !== undefined ? { threshold: decision.systemOne.threshold, rule: `answer is true when probability is at or above ${decision.systemOne.threshold}` } : {}),
             calibration: "Probabilities are the model's own. The provider does not promise they are calibrated.",
           },
