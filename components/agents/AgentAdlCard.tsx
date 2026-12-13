@@ -4,6 +4,7 @@ import { useEffect, useState } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import { allowedAnswers, timesThousand } from "@/lib/listings/decision-terms"
+import { standardPaymentLabels, standardPaymentSummary } from "@/lib/listings/standard-payments"
 
 type AdlIntent = {
   asset?: { symbol?: string; network?: string }
@@ -16,7 +17,7 @@ type AdlResponse = {
   source: "provider" | "generated" | null
   level: number
   status: "pass" | "fail"
-  adl: { metadata?: { description?: string }; model?: { cost?: { latencyBudget?: string } }; harness?: { evalGates?: { id?: string; type?: string; required?: boolean; evidence?: { schema?: unknown } }[] }; extensions?: { x402?: { intents?: AdlIntent[]; protocolFee?: { bps?: number; launchRate?: { bps?: number; endsAt?: string } } }; receipts?: { refs?: { format?: string }[] } } }
+  adl: { metadata?: { description?: string }; model?: { cost?: { latencyBudget?: string } }; harness?: { evalGates?: { id?: string; type?: string; required?: boolean; evidence?: { schema?: unknown } }[] }; extensions?: { x402?: { intents?: AdlIntent[]; protocolFee?: { bps?: number; launchRate?: { bps?: number; endsAt?: string } } }; receipts?: { refs?: { format?: string }[] }; identity?: { standardPayments?: unknown } } }
 }
 
 /** The price of one output unit: outputPerMillion x tokensPerUnit / 1,000,000, exact. Same rule as adlPricePerUnit in the protocol package, kept here so the page does not load the validator. */
@@ -79,6 +80,8 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
   const answers = decision ? allowedAnswers(data.adl.harness?.evalGates) : undefined
   const latency = decision ? data.adl.model?.cost?.latencyBudget : undefined
   const judges = intent?.budget?.acceptedJudges
+  // Direct payments the provider also takes. Shown apart from the escrow settlement, never as part of it.
+  const standard = decision ? [] : standardPaymentLabels(data.adl.extensions?.identity?.standardPayments)
   const launchEnds = fee?.launchRate?.endsAt ? new Date(fee.launchRate.endsAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : ""
 
   return (
@@ -143,7 +146,7 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
         ) : null}
         <div>
           <dt className="text-xs uppercase tracking-wider text-gray-500">Settlement</dt>
-          <dd className="mt-1 text-white">{decision ? "From a Budget only: one price for each valid answer, nothing for an answer that does not fit" : intent?.settlement === "metered-escrow" ? "Metered escrow: pay for the tokens used" : intent?.settlement === "escrow" ? "Escrow" : intent?.settlement ?? ""}</dd>
+          <dd className="mt-1 text-white">{decision ? "From a Budget only: one price for each valid answer, nothing for an answer that does not fit" : intent?.settlement === "metered-escrow" ? "RAP escrow, metered: pay for the tokens used" : intent?.settlement === "escrow" ? "RAP escrow" : intent?.settlement ?? ""}</dd>
         </div>
         {judges ? (
           <div data-testid="agent-adl-budgets">
@@ -152,6 +155,12 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
               {judges.length === 0 ? "Takes Budgets with no judge" : `Takes Budgets, with no judge or ${judges.length === 1 ? "its accepted judge" : `one of its ${judges.length} accepted judges`}`}
               {intent?.budget?.minReservation ? `. Smallest share ${intent.budget.minReservation} ${symbol}` : ""}
             </dd>
+          </div>
+        ) : null}
+        {standard.length > 0 ? (
+          <div data-testid="agent-adl-standard-payments">
+            <dt className="text-xs uppercase tracking-wider text-gray-500">Standard payments</dt>
+            <dd className="mt-1 text-white">{standardPaymentSummary(standard)}</dd>
           </div>
         ) : null}
         <div>

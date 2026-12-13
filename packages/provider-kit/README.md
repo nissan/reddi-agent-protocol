@@ -482,6 +482,7 @@ What you take on by switching it on:
 - **A payment is good for one request.** Each offer names a voucher key that your provider derives from its wallet key and the request's body. A channel opened for one request cannot pay another, and one channel pays one call. An offer is good for about two minutes.
 - **Channels are written to `.rap-provider/upto-channels.jsonl`** (`payments.upto.file`) before the open is sent. A channel left open by a stop is closed at zero at the next start, so the buyer has its deposit back without waiting; a close that was signed before the stop is looked up, never guessed at. If your provider never comes back, the buyer can take the deposit back by itself after 15 minutes.
 - `payments.upto.maxFailedSettlesPerHour` (default 20) withdraws the offer for the rest of an hour after that many opens that reached the network and failed.
+- Your ADL names every standard payment you switched on (`exact`, `upto`, MPP `charge`) beside the RAP escrow charge, with what it does not carry, and your listing shows them apart from RAP escrow. Run `rap-provider register` again after switching one on or off.
 - `rap-provider doctor` adds lines for this rail when it is on: the token account its payout and fee use, whether the wallet's SOL covers the rent of `maxOpenChannels` channels at once, and whether the channel file can be written.
 - USDC chat providers only; not media or decision providers, and not serverless hosts.
 

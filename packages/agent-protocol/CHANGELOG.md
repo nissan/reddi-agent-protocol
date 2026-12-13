@@ -2,6 +2,12 @@
 
 All notable changes to this package are documented here. Dates are AEST.
 
+## Unreleased
+
+### Added
+
+- Standard payments in a provider's ADL (#1429). `buildProviderAdl` takes `standardPayments` (`x402-exact`, `x402-upto`, `mpp-charge`) and states each under `extensions.identity.standardPayments` with what it carries: `{ rail, protocol, scheme, refundOfUnusedTokens, judge: false, rating: false }`. They sit beside the charge intent, never in it: the charge intent stays RAP escrow, and the ADL v0.3 schema is unchanged. `providerTermsFromAdl` reads them back as `terms.standardPayments` and refuses a document whose entry is an unknown rail, is repeated, or states a rail other than exactly as it is (for example a direct payment that claims a judge, a rating or a refund of unused tokens it does not have). New exports: `ADL_STANDARD_PAYMENT_RAILS`, `adlStandardPayment`, `standardPaymentsFromAdl`, and the types `AdlStandardPayment` and `AdlStandardPaymentRail`.
+
 ## 0.6.0 — 2026-12-11
 
 ### Added
