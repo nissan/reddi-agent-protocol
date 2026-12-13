@@ -16,7 +16,8 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac } from "node:crypto";
-import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Keypair, PublicKey, VersionedTransaction } from "@solana/web3.js";
 import type { ExactSettled, ExactTerms } from "./exact.js";
 
@@ -30,6 +31,8 @@ export const MPP_MPPX_VERSION = "0.22.14";
 /** The longest `Authorization: Payment` value read. A charge credential with one signed transaction is about 2,400 characters. */
 export const MPP_MAX_AUTHORIZATION_CHARS = 8_192;
 
+const PAY_KIT_PACKAGE: string = ["@solana", "pay-kit"].join("/");
+const MPPX_PACKAGE: string = ["mp", "px"].join("");
 const ASSOCIATED_TOKEN_PROGRAM = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const CONSUMED_KEY_PREFIX = "solana:consumed-signature:";
 /** Long past the time a transaction's blockhash can still land it. */
@@ -196,12 +199,11 @@ function requireVersion(name: string, version: string): void {
   let found: string | undefined;
   try {
     // The package's own manifest, found from its entry point: neither package exports `package.json`.
-    const require = createRequire(import.meta.url);
-    let dir = require.resolve(name);
+    let dir = fileURLToPath(import.meta.resolve(name));
     for (let i = 0; i < 8 && found === undefined; i += 1) {
       dir = dir.slice(0, Math.max(dir.lastIndexOf("/"), dir.lastIndexOf("\\")));
       try {
-        const manifest = require(`${dir}/package.json`) as { name?: unknown; version?: unknown };
+        const manifest = JSON.parse(readFileSync(`${dir}/package.json`, "utf8")) as { name?: unknown; version?: unknown };
         if (manifest.name === name && typeof manifest.version === "string") found = manifest.version;
       } catch {
         // Not at the package root yet.
@@ -229,12 +231,13 @@ export async function referenceMppChargeDesk(input: {
   offerSeconds: number;
   now?: () => number;
 }): Promise<MppChargeDesk> {
-  requireVersion("@solana/pay-kit", MPP_PAY_KIT_VERSION);
-  requireVersion("mppx", MPP_MPPX_VERSION);
+  requireVersion(PAY_KIT_PACKAGE, MPP_PAY_KIT_VERSION);
+  requireVersion(MPPX_PACKAGE, MPP_MPPX_VERSION);
   const now = input.now ?? Date.now;
-  // The kit's package.json names pay-kit as an optional peer, so it is loaded by name at run time.
-  const payKitName = "@solana/pay-kit";
-  const payKit = (await import(payKitName)) as {
+  // The kit's package.json names pay-kit as an optional peer. It is found and loaded at run time, by its file,
+  // so a bundler that packs the kit for a host where this rail is off (a serverless app) does not follow it.
+  const payKitEntry = import.meta.resolve(PAY_KIT_PACKAGE);
+  const payKit = (await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ payKitEntry)) as {
     createPayKit(config: Record<string, unknown>): Promise<{ requirePayment(request: Request, gate: () => Record<string, unknown>): Promise<Record<string, unknown>> }>;
     Signer: { bytes(secretKey: Uint8Array): Promise<unknown> };
     usd(amount: string, coin: string): unknown;
