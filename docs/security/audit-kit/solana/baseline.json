@@ -1,0 +1,241 @@
+{
+  "build": "pinocchio-escrow-v1-default",
+  "revision": "3bbffe20f64aa77f8677b7cba72043617d3bae48",
+  "catalogue_sha256": "5e4b7a1d5be8db758e704a7ed74887691b09f0c2d3852f7a5adb8a15167c5800",
+  "rows": [
+    {
+      "id": "SOL-001",
+      "name": "Parent binding",
+      "owner": "S1",
+      "reason": "Budget and delivery records",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-002",
+      "name": "PDA authority",
+      "owner": "S1",
+      "reason": "Escrow and rating identities",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-003",
+      "name": "Account ownership",
+      "owner": "S1",
+      "reason": "S1.7 account inventory",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-004",
+      "name": "Initialised state",
+      "owner": "S1",
+      "reason": "Delivery and budget state",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-005",
+      "name": "Initialisation authority",
+      "owner": "S1",
+      "reason": "Pause configuration",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-006",
+      "name": "Crank authority",
+      "owner": "S1 + S7",
+      "reason": "S1.14 and S1.21 payouts",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-007",
+      "name": "Pause policy",
+      "owner": "S1",
+      "reason": "Emergency pause runbook and exit policies",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-008",
+      "name": "Minimum amounts",
+      "owner": "S1 + S7",
+      "reason": "Lock and budget amount rules",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-009",
+      "name": "Net receipts",
+      "owner": "S1 + S7",
+      "reason": "S1.20 and S7 token accounting",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-010",
+      "name": "Zero supply",
+      "owner": "S1 + S7",
+      "reason": "Confirm whether any budget issues reward shares",
+      "scope": "pending",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-011",
+      "name": "Initial share price",
+      "owner": "S1 + S7",
+      "reason": "Confirm whether any share issuance exists",
+      "scope": "pending",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-012",
+      "name": "Unsolicited balances",
+      "owner": "S1 + S7",
+      "reason": "Vault balances and close policy",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-013",
+      "name": "Destination lifecycle",
+      "owner": "S1 + S7",
+      "reason": "Token payout and refund destinations",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-014",
+      "name": "Minimum output",
+      "owner": "S1 + S7",
+      "reason": "Confirm swap scope separately from off-chain integrations",
+      "scope": "pending",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-015",
+      "name": "Price freshness",
+      "owner": "S1 + S7",
+      "reason": "Confirm price feed dependencies",
+      "scope": "pending",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-016",
+      "name": "Narrowing conversions",
+      "owner": "S1 + S7",
+      "reason": "Fee and budget arithmetic",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-017",
+      "name": "Rounding direction",
+      "owner": "S1 + S7",
+      "reason": "S1.16 and S7 fee distribution",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    },
+    {
+      "id": "SOL-018",
+      "name": "Token-2022 fees",
+      "owner": "S1 + S7",
+      "reason": "S1.20 token payouts",
+      "scope": "applicable",
+      "review": {
+        "result": "unknown"
+      },
+      "test": {
+        "result": "unknown"
+      }
+    }
+  ]
+}
