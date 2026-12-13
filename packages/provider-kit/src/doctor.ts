@@ -19,6 +19,7 @@ import { createBusyProbe, loadedOllamaModels, ollamaRoot } from "./busy.js";
 import type { Upstream } from "./upstream.js";
 import { publicAddressChecks, type ReachabilityDeps } from "./reachability.js";
 import { createMediaDesk, type MediaDesk } from "./media.js";
+import { MPP_MPPX_VERSION, MPP_PAY_KIT_VERSION, mppPackagesReady } from "./mpp-charge.js";
 
 export type CheckStatus = "pass" | "warn" | "fail";
 export interface DoctorCheck {
@@ -54,7 +55,14 @@ export interface DoctorInput {
   clock?: () => number;
   /** For a media provider: the desk that runs the test job. Defaults to one over the configured adapter and results folder. */
   mediaDesk?: Pick<MediaDesk, "tryJob">;
+  /** Whether the optional MPP packages are installed at the checked versions. Defaults to a real check. */
+  mppPackages?: () => { ok: true } | { ok: false; message: string };
 }
+
+/** What the wallet pays the network for one standard payment it sponsors: two signatures. A refund costs one more. */
+export const DIRECT_PAYMENT_FEE_LAMPORTS = 10_000n;
+/** Below this many sponsored calls of SOL (twice the balance every provider needs), doctor warns a provider that takes standard payments. */
+export const DIRECT_PAYMENT_MIN_CALLS = 2_000n;
 
 /** A cold call that takes this share of `upstream.timeoutMs` or more is too close to the limit. */
 export const COLD_START_WARN_SHARE = 0.5;
@@ -99,6 +107,9 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
   const fetchImpl = input.fetchImpl ?? (fetch as unknown as FetchLike);
   const checks: DoctorCheck[] = [];
   const add = (check: DoctorCheck) => checks.push(check);
+  let walletLamports: bigint | undefined;
+  /** "ready", or what is wrong with the wallet's own token account, once it has been read. */
+  let usualAccount: string | undefined;
   const done = () => ({ ok: checks.every((c) => c.status !== "fail"), checks });
 
   if (config.media) {
@@ -138,6 +149,7 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
 
     const wallet = await chain.readAccount(new PublicKey(config.wallet));
     const lamports = wallet?.lamports ?? 0n;
+    walletLamports = lamports;
     add(lamports >= WALLET_MIN_LAMPORTS
       ? { name: "Wallet balance", status: "pass", detail: `${sol(lamports)} for fees` }
       : { name: "Wallet balance", status: "fail", detail: `${sol(lamports)} held, at least ${sol(WALLET_MIN_LAMPORTS)} needed for fees and account rent`, fix: config.network === "solana-devnet" ? `Fund ${config.wallet} at https://faucet.solana.com (devnet).` : `Send SOL to ${config.wallet}.` });
@@ -162,6 +174,7 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
           ? { name: "Recovery payout account", status: "pass", detail: `${token.payoutAccount.toBase58()} can receive payouts if the usual account cannot` }
           : { name: "Recovery payout account", status: "fail", detail: `${token.payoutAccount.toBase58()}: ${recovery.detail}`, fix: `Set payoutAccount to a ${token.price.currency} token account this wallet owns, or remove the setting.` });
       }
+      usualAccount = heldCheck.ok ? "ready" : heldCheck.detail ?? heldCheck.problem;
       if (heldCheck.ok) {
         add({ name: `${token.price.currency} token account`, status: "pass", detail: `${tokenAccount.toBase58()} receives payouts` });
       } else if (heldCheck.problem === "missing") {
@@ -265,7 +278,81 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
     ? { name: "Payment memory", status: "pass", detail: `accepted escrows are remembered in ${config.replayFile}` }
     : { name: "Payment memory", status: "fail", detail: `${replayDirectory} cannot be written`, fix: "Set replayFile to a path this process can write, on a disk that survives restarts." });
 
+  for (const check of directPaymentChecks(config, { walletLamports, usualAccount, canWrite: input.canWrite ?? defaultCanWrite, mppPackages: input.mppPackages ?? mppPackagesReady })) add(check);
+  for (const check of uptoChecks(config, { walletLamports, usualAccount, canWrite: input.canWrite ?? defaultCanWrite })) add(check);
+
   return done();
+}
+
+/**
+ * A provider that takes standard payments (x402 `exact`, MPP `charge`): the
+ * things those rails need that RAP escrow does not. Each payment is a plain
+ * transfer the provider's wallet sponsors and submits, straight into the
+ * wallet's own token account, recorded in a file so a restart can still refund.
+ */
+/** SOL a channel holds from the provider wallet while its call runs: the channel's rent and its token account's, plus the fees of the open and the close. Measured on devnet. */
+export const UPTO_CHANNEL_FLOAT_LAMPORTS = 1_760_000n;
+
+/**
+ * Standard `upto` payments (`payments.upto`): what the rail is, the token
+ * account its payout and fee use, whether the wallet's SOL covers the rent of
+ * the channels it may hold at once, and whether the channel record can be
+ * written. Nothing is listed when it is off.
+ */
+function uptoChecks(config: ProviderConfig, seen: { walletLamports: bigint | undefined; usualAccount: string | undefined; canWrite: (directory: string) => boolean }): DoctorCheck[] {
+  if (!config.upto.enabled) return [];
+  const checks: DoctorCheck[] = [];
+  checks.push({ name: "Standard upto payments", status: "pass", detail: "on: a buyer deposits the most a call can cost into a payment channel, and this provider is paid what the call used, with the RAP fee in the same transaction and the rest back to the buyer. These calls have no judge and no rating; RAP escrow and Budgets keep those" });
+  if (seen.usualAccount !== undefined && seen.usualAccount !== "ready") {
+    checks.push({ name: "Standard upto account", status: "fail", detail: `a channel pays only into this wallet's own ${config.terms.price.currency} token account, and the RAP fee leaves from it; it is not usable (${seen.usualAccount}), so no channel could be closed for payment`, fix: "Fix the token account above, or turn payments.upto off until it is fixed." });
+  }
+  if (seen.walletLamports !== undefined) {
+    const channels = seen.walletLamports / UPTO_CHANNEL_FLOAT_LAMPORTS;
+    const limit = BigInt(config.upto.maxOpenChannels);
+    checks.push(channels >= limit
+      ? { name: "Standard upto rent", status: "pass", detail: `this wallet fronts about ${sol(UPTO_CHANNEL_FLOAT_LAMPORTS)} for each open channel and gets most of it back about ten minutes later; it holds enough for the ${limit} channels payments.upto.maxOpenChannels allows at once` }
+      : { name: "Standard upto rent", status: "warn", detail: `this wallet fronts about ${sol(UPTO_CHANNEL_FLOAT_LAMPORTS)} for each open channel and gets most of it back about ten minutes later; it holds enough for about ${channels} at once, and payments.upto.maxOpenChannels allows ${limit}`, fix: `Send SOL to ${config.wallet}, or lower payments.upto.maxOpenChannels: a wallet that runs out of SOL can open no channel and close none.` });
+  }
+  const directory = dirname(resolve(config.upto.file));
+  checks.push(seen.canWrite(directory)
+    ? { name: "Standard upto record", status: "pass", detail: `channels are recorded in ${config.upto.file}, so a restart closes a channel left open and takes its rent back` }
+    : { name: "Standard upto record", status: "fail", detail: `${directory} cannot be written, so a channel left open by a stop would not be closed at the next start and its rent would stay out`, fix: "Set payments.upto.file to a path this process can write, on a disk that survives restarts." });
+  return checks;
+}
+
+function directPaymentChecks(
+  config: ProviderConfig,
+  seen: { walletLamports: bigint | undefined; usualAccount: string | undefined; canWrite: (directory: string) => boolean; mppPackages: () => { ok: true } | { ok: false; message: string } },
+): DoctorCheck[] {
+  const rails = [...(config.exact.enabled ? ["x402 exact"] : []), ...(config.mppCharge.enabled ? ["MPP charge"] : [])];
+  if (rails.length === 0) return [];
+  const checks: DoctorCheck[] = [];
+  const setting = config.exact.enabled && config.mppCharge.enabled ? "payments.exact and payments.mppCharge" : config.exact.enabled ? "payments.exact" : "payments.mppCharge";
+  checks.push({ name: "Standard payments", status: "pass", detail: `on for ${rails.join(" and ")}: a buyer pays the fixed maximum for a call by plain transfer. These calls have no refund of unused tokens, no judge and no rating; RAP escrow and Budgets keep those` });
+
+  if (seen.usualAccount !== undefined && seen.usualAccount !== "ready") {
+    checks.push({ name: "Standard payment account", status: "fail", detail: `standard payments land only in this wallet's own ${config.terms.price.currency} token account, which is not usable (${seen.usualAccount}); a recovery payout account does not receive them`, fix: `Fix the token account above, or turn ${setting} off until it is fixed.` });
+  }
+
+  if (seen.walletLamports !== undefined) {
+    const calls = seen.walletLamports / DIRECT_PAYMENT_FEE_LAMPORTS;
+    checks.push(calls >= DIRECT_PAYMENT_MIN_CALLS
+      ? { name: "Standard payment fees", status: "pass", detail: `this wallet pays the network fee for every standard payment (about ${sol(DIRECT_PAYMENT_FEE_LAMPORTS)} each); it holds enough for about ${calls} of them` }
+      : { name: "Standard payment fees", status: "warn", detail: `this wallet pays the network fee for every standard payment (about ${sol(DIRECT_PAYMENT_FEE_LAMPORTS)} each) and holds enough for only about ${calls} of them`, fix: `Send SOL to ${config.wallet}, and keep it topped up: a wallet with no SOL can take no standard payment and send no refund.` });
+  }
+
+  const recordDirectory = dirname(resolve(config.exact.file));
+  checks.push(seen.canWrite(recordDirectory)
+    ? { name: "Standard payment record", status: "pass", detail: `payments and refunds are recorded in ${config.exact.file}, so a restart can still refund a paid call that was not served` }
+    : { name: "Standard payment record", status: "fail", detail: `${recordDirectory} cannot be written, so a paid call that was not served could not be refunded after a restart`, fix: "Set payments.exact.file to a path this process can write, on a disk that survives restarts." });
+
+  if (config.mppCharge.enabled) {
+    const packages = seen.mppPackages();
+    checks.push(packages.ok
+      ? { name: "MPP packages", status: "pass", detail: `@solana/pay-kit ${MPP_PAY_KIT_VERSION} and mppx ${MPP_MPPX_VERSION} are installed` }
+      : { name: "MPP packages", status: "fail", detail: packages.message.split(": npm install")[0]!, fix: `npm install @solana/pay-kit@${MPP_PAY_KIT_VERSION} mppx@${MPP_MPPX_VERSION} (the provider will not start with MPP charge on until they are there).` });
+  }
+  return checks;
 }
 
 /**

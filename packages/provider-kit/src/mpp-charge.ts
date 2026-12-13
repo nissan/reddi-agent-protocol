@@ -215,6 +215,17 @@ function requireVersion(name: string, version: string): void {
   if (found !== version) throw new Error(`MPP charge needs ${name} ${version} installed beside the kit${found ? ` (found ${found})` : ""}: npm install @solana/pay-kit@${MPP_PAY_KIT_VERSION} mppx@${MPP_MPPX_VERSION}`);
 }
 
+/** Whether the two optional packages MPP charge runs on are installed at the versions this kit was checked against. */
+export function mppPackagesReady(): { ok: true } | { ok: false; message: string } {
+  try {
+    requireVersion(PAY_KIT_PACKAGE, MPP_PAY_KIT_VERSION);
+    requireVersion(MPPX_PACKAGE, MPP_MPPX_VERSION);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : "the MPP packages could not be read" };
+  }
+}
+
 /**
  * pay-kit's MPP server code, run in this process with the provider wallet as
  * recipient and fee payer. Pull mode only, one split leg at most (the RAP fee),
