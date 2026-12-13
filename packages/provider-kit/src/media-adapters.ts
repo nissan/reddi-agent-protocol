@@ -11,6 +11,7 @@ import type { MediaAdapterConfig, MediaConfig } from "./media-config.js";
 import { resolve, join } from "node:path";
 import { createComfyUiAdapter } from "./media-comfyui.js";
 import { createCommandAdapter } from "./media-command.js";
+import { createRgpuAdapter } from "./media-rgpu.js";
 
 /** A job after the kit's checks: only these fields ever reach an adapter. */
 export type CheckedJob =
@@ -184,5 +185,6 @@ export function mediaAdapterFor(config: MediaConfig): MediaAdapter {
   if (a.type === "openai-images") return createOpenAiImagesAdapter(a);
   if (a.type === "comfyui") return createComfyUiAdapter(a);
   if (a.type === "command") return createCommandAdapter(a, commandWorkDir(config));
+  if (a.type === "rgpu") return createRgpuAdapter(a);
   return createMockMediaAdapter();
 }

@@ -25,6 +25,8 @@ export type MediaAdapterConfig =
   | { type: "openai-speech"; baseUrl: string; model: string; voices: string[]; format: "wav" | "flac"; apiKey?: string; apiKeyEnv: string }
   /** A program of the provider's own, run once a job with no shell. The job is a JSON file; the results are the files it writes. */
   | { type: "command"; command: string; args: string[]; cwd?: string; env: Record<string, string>; passEnv: string[]; voices: string[]; sizes: string[] }
+  /** rgpu on this machine: jobs wait in rgpu's own queue and GPU gate, beside the provider's other GPU work. */
+  | { type: "rgpu"; baseUrl: string; model: string; fps?: number; voices: string[]; sizes: string[]; token?: string; tokenEnv: string; pollMs: number }
   /** A server with OpenAI's `POST /images/generations` that answers with base64 images. */
   | { type: "openai-images"; baseUrl: string; model: string; sizes: string[]; sendResponseFormat: boolean; apiKey?: string; apiKeyEnv: string };
 
@@ -268,6 +270,28 @@ export function parseMediaConfig(raw: unknown, context: MediaParseContext, error
       const pollSeconds = a.pollSeconds === undefined ? 1 : Number(a.pollSeconds);
       if (!(pollSeconds >= 0.2 && pollSeconds <= 30)) errors.push("media.adapter.pollSeconds: must be from 0.2 to 30");
       if (isRecord(workflow) && inputs.prompt) adapter = { type, baseUrl, workflow, inputs: inputs as ComfyInputs, ...(fps !== undefined ? { fps } : {}), sizes, ...(outputNode !== undefined ? { outputNode } : {}), pollMs: Math.round(pollSeconds * 1_000) };
+    } else if (type === "rgpu") {
+      known("media.adapter", a, ["type", "baseUrl", "model", "fps", "voices", "sizes", "tokenEnv", "pollSeconds"]);
+      if (!context.isServiceUrl(baseUrl)) errors.push('media.adapter.baseUrl: must be rgpu on this machine, such as "http://127.0.0.1:8777" or this machine\'s tailnet address');
+      const rgpuModel = text(a.model);
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(rgpuModel)) errors.push('media.adapter.model: required, the rgpu model to run, such as "z-image-turbo", "wan22-t2v-14b" or "kokoro-82m"');
+      const tokenEnv = text(a.tokenEnv) || "RGPU_TOKEN";
+      if (!/^[A-Z_][A-Z0-9_]*$/.test(tokenEnv)) errors.push("media.adapter.tokenEnv: must be the name of an environment variable");
+      const token = text(context.env[tokenEnv]) || undefined;
+      const voices = a.voices === undefined ? [] : strings("media.adapter.voices", a.voices, /^[A-Za-z0-9_.+-]{1,64}$/);
+      if (a.voices !== undefined && kind !== "speech" && MEDIA_KINDS.includes(kind)) errors.push("media.adapter.voices: only for a speech provider");
+      const sizes = a.sizes === undefined ? [] : strings("media.adapter.sizes", a.sizes, /^[1-9]\d{1,3}x[1-9]\d{1,3}$/);
+      if (a.sizes !== undefined && kind !== "image" && MEDIA_KINDS.includes(kind)) errors.push("media.adapter.sizes: only for an image provider");
+      // rgpu's image workflows make one image a job.
+      if (kind === "image" && limits.maxCount !== 1) errors.push("media.limits.maxCount: set it to 1; rgpu makes one image a job");
+      let fps: number | undefined;
+      if (kind === "video") {
+        fps = Number(a.fps);
+        if (!Number.isSafeInteger(fps) || fps < 1 || fps > 120) errors.push("media.adapter.fps: required for video, the frames a second the rgpu model renders (16 for Wan)");
+      } else if (a.fps !== undefined) errors.push("media.adapter.fps: only for video");
+      const pollSeconds = a.pollSeconds === undefined ? 2 : Number(a.pollSeconds);
+      if (!(pollSeconds >= 0.2 && pollSeconds <= 30)) errors.push("media.adapter.pollSeconds: must be from 0.2 to 30");
+      adapter = { type, baseUrl, model: rgpuModel, ...(fps !== undefined ? { fps } : {}), voices, sizes, ...(token ? { token } : {}), tokenEnv, pollMs: Math.round(pollSeconds * 1_000) };
     } else if (type === "command") {
       known("media.adapter", a, ["type", "command", "args", "cwd", "env", "passEnv", "voices", "sizes"]);
       const command = typeof a.command === "string" ? a.command : "";
@@ -305,7 +329,7 @@ export function parseMediaConfig(raw: unknown, context: MediaParseContext, error
       const sizes = a.sizes === undefined ? [] : strings("media.adapter.sizes", a.sizes, /^[1-9]\d{1,3}x[1-9]\d{1,3}$/);
       if (a.sizes !== undefined && kind !== "image" && MEDIA_KINDS.includes(kind)) errors.push("media.adapter.sizes: only for an image provider");
       adapter = { type, command, args, ...(cwd !== undefined ? { cwd } : {}), env, passEnv, voices, sizes };
-    } else errors.push('media.adapter.type: must be "openai-speech", "openai-images", "comfyui", "command" or "mock"');
+    } else errors.push('media.adapter.type: must be "openai-speech", "openai-images", "comfyui", "rgpu", "command" or "mock"');
   }
 
   if (errors.length > before || !adapter) return undefined;

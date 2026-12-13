@@ -131,9 +131,28 @@ writes a config with a `media` section and a mock model, so you can try the whol
 ```
 
 - `kind` is `speech`, `image` or `video`. One provider sells one kind; run a second provider for a second kind.
-- `adapter` is the model the kit calls. `openai-speech` posts to `<baseUrl>/audio/speech` (Kokoro-FastAPI, LocalAI, a hosted speech API). `openai-images` posts to `<baseUrl>/images/generations` and takes the image inline only (`b64_json`); an answer that carries a link instead is refused, so the kit never fetches an address a model server names. `mock` makes a tone, a flat image or a one-second clip, and is refused on mainnet. A hosted API's key is read from the environment variable `apiKeyEnv` names (default `MEDIA_API_KEY`), never from the config. `comfyui` runs a workflow of your own for images or video; see "ComfyUI" below. `command` runs a program of your own for any model the others do not reach; see "Your own program" below.
+- `adapter` is the model the kit calls. `openai-speech` posts to `<baseUrl>/audio/speech` (Kokoro-FastAPI, LocalAI, a hosted speech API). `openai-images` posts to `<baseUrl>/images/generations` and takes the image inline only (`b64_json`); an answer that carries a link instead is refused, so the kit never fetches an address a model server names. `mock` makes a tone, a flat image or a one-second clip, and is refused on mainnet. A hosted API's key is read from the environment variable `apiKeyEnv` names (default `MEDIA_API_KEY`), never from the config. `rgpu` sends each job through rgpu on the same machine, in its queue behind your other GPU work; see "rgpu" below. `comfyui` runs a workflow of your own for images or video; see "ComfyUI" below. `command` runs a program of your own for any model the others do not reach; see "Your own program" below.
 - `price.perSecond` (speech, video) or `price.perImage` replaces the two token prices. The kit states it in your ADL as an output unit: one output token is one millisecond, or one image.
 - A media provider has no `upstream`, no `systemPrompt` and no sessions, and the serverless build refuses a `media` config, since results live on a disk.
+
+### rgpu
+
+If the machine already runs [rgpu](https://github.com/nissan/remote-llm-calls) (one job at a time on the card, with the other engine's models moved out before each switch), sell through it rather than around it. A paid job then waits in rgpu's queue behind your own renders and text jobs, instead of reaching ComfyUI at the same time as them. You name an rgpu model, with no workflow to export:
+
+```json
+"media": {
+  "kind": "video",
+  "adapter": { "type": "rgpu", "baseUrl": "http://127.0.0.1:8777", "model": "wan22-t2v-14b", "fps": 16 },
+  "limits": { "maxSeconds": 5, "jobTimeoutSeconds": 1800 }
+}
+```
+
+- `baseUrl` is rgpu on this machine: loopback, or this machine's own tailnet address and port 8777 if rgpu listens only there. rgpu keeps a job's files for the caller only when the caller is on the same machine.
+- `model` is an rgpu model of the provider's kind: an image workflow such as `z-image-turbo` (set `limits.maxCount` to 1, since rgpu makes one image a job; `sizes` may list sizes up to the workflow's own), a video workflow such as `wan22-t2v-14b` (`fps` is required, 16 for Wan), or a voice such as `kokoro-82m` (`voices` lists the ones a buyer may pick, from rgpu's gateway voice list).
+- If rgpu has an auth token, put it in the environment variable `tokenEnv` names (default `RGPU_TOKEN`), never in the config.
+- The kit submits each job with `keep`, so the result stays on rgpu instead of going out by Taildrop. It follows the job, fetches the files the job's own record names, measures them as for any result, and deletes the job from rgpu. A job past `limits.jobTimeoutSeconds` is cancelled on rgpu; set that limit to cover the wait behind your own work (up to 3600).
+- rgpu holds a kept job to its public limits: it downloads no model, and refuses a size or length past the model's defaults. `rap-provider doctor` checks that rgpu answers, offers the model, and that `maxSeconds` and `sizes` fit those defaults. It runs no test job, because that would use the GPU: try one paid job on devnet before you list.
+- Needs an rgpu new enough to keep jobs for a caller on the same machine (`POST /jobs` with `keep`, `GET /jobs/<id>/files/<name>`).
 
 ### ComfyUI
 

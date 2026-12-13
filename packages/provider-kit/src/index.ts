@@ -20,4 +20,5 @@ export * from "./media-measure.js";
 export * from "./media-adapters.js";
 export * from "./media-comfyui.js";
 export * from "./media-command.js";
+export * from "./media-rgpu.js";
 export * from "./media.js";
