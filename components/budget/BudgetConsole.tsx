@@ -34,6 +34,10 @@ const MAX_PROVIDERS = 4;
 const LAST_BUDGET_KEY = "rap-budget-last";
 /** A started Budget whose key is not switched on yet, kept for this tab so a reload can finish activating it. */
 const PENDING_BUDGET_KEY = "rap-budget-pending";
+/** A phone QR on show whose Budget is not found yet (#1375), kept for this tab: until then the agent's key exists nowhere else, so a reload would lose it. */
+const PENDING_PHONE_KEY = "rap-budget-phone";
+/** How long after a QR ends the page still looks for its Budget: a wallet can fetch the transaction at the last second, and it lands or dies within a couple of minutes. */
+const QR_FIND_AFTER_END_SECONDS = 300;
 const FAUCET_URL = "https://faucet.solana.com";
 /** The payer's runbook for freezing and closing a Budget without this page (#1209). */
 const RECOVERY_DOC_URL = "https://github.com/nissan/reddi-agent-protocol/blob/main/docs/BUDGET-PAYER-RECOVERY.md";
@@ -202,6 +206,28 @@ function writePending(p: Pending | null) {
   }
 }
 
+type PendingPhone = { ticket: string; agentSecret: string; url: string; expiresAt: number; model: string | null };
+
+function readPendingPhone(): PendingPhone | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_PHONE_KEY);
+    const p = raw ? (JSON.parse(raw) as Partial<PendingPhone>) : null;
+    const ok = p && typeof p.ticket === "string" && typeof p.agentSecret === "string" && typeof p.url === "string" && typeof p.expiresAt === "number" && (p.model === null || typeof p.model === "string");
+    return ok ? (p as PendingPhone) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePendingPhone(p: PendingPhone | null) {
+  try {
+    if (p) window.sessionStorage.setItem(PENDING_PHONE_KEY, JSON.stringify(p));
+    else window.sessionStorage.removeItem(PENDING_PHONE_KEY);
+  } catch {
+    // Without storage a reload while the phone approves loses the key: the Budget can still be closed from its page.
+  }
+}
+
 const STATE_LABEL: Record<Slice["state"], string> = {
   open: "Working: calls are being metered",
   posted: "Posted what it is owed",
@@ -265,8 +291,8 @@ export default function BudgetConsole() {
   const [gone, setGone] = useState(false);
   const [copied, setCopied] = useState(false);
   const [lastSignature, setLastSignature] = useState<string | null>(null);
-  /** "Pay with your phone" (#1375): the QR on show, and whether it has ended. */
-  const [phone, setPhone] = useState<{ ticket: string; image: string; url: string; expiresAt: number; ended: boolean } | null>(null);
+  /** "Pay with your phone" (#1375): the QR on show; `landing` once it has ended but an approval may still land; `ended` when the page has stopped looking. */
+  const [phone, setPhone] = useState<{ ticket: string; image: string; url: string; expiresAt: number; landing: boolean; ended: boolean } | null>(null);
   const phoneRun = useRef(0);
   const watching = useRef<string | null>(null);
 
@@ -531,8 +557,10 @@ export default function BudgetConsole() {
         return;
       }
       const image = await QRCode.toDataURL(body.solanaPayUrl, { margin: 1, width: 300, errorCorrectionLevel: "M" });
-      setPhone({ ticket: body.ticket, image, url: body.solanaPayUrl, expiresAt: body.expiresAt, ended: false });
-      void watchPhone(run, body.ticket, body.agentSecret, body.expiresAt);
+      const model = offer.providers.find((p) => p.id === picked[0])?.model ?? null;
+      writePendingPhone({ ticket: body.ticket, agentSecret: body.agentSecret, url: body.solanaPayUrl, expiresAt: body.expiresAt, model });
+      setPhone({ ticket: body.ticket, image, url: body.solanaPayUrl, expiresAt: body.expiresAt, landing: false, ended: false });
+      void watchPhone(run, body.ticket, body.agentSecret, body.expiresAt, model);
     } catch {
       setMessage("The QR could not be made. Nothing was signed; try again.");
     } finally {
@@ -540,9 +568,14 @@ export default function BudgetConsole() {
     }
   }
 
-  async function watchPhone(run: number, ticket: string, agentSecret: string, expiresAt: number) {
+  async function watchPhone(run: number, ticket: string, agentSecret: string, expiresAt: number, model: string | null) {
+    const stop = () => {
+      writePendingPhone(null);
+      setPhone((current) => (current ? { ...current, landing: false, ended: true } : current));
+    };
     // Polls a little past the QR's end: a wallet can sign just before it and land just after.
-    while (phoneRun.current === run && Date.now() < (expiresAt + 120) * 1000) {
+    while (phoneRun.current === run && Date.now() < (expiresAt + QR_FIND_AFTER_END_SECONDS) * 1000) {
+      if (Date.now() >= expiresAt * 1000) setPhone((current) => (current && !current.landing && !current.ended ? { ...current, landing: true } : current));
       try {
         const response = await fetch("/api/budget/v1/qr/status", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ticket }), cache: "no-store" });
         const body = (await response.json()) as { state?: string; id?: string; budget?: string };
@@ -551,14 +584,15 @@ export default function BudgetConsole() {
           const key = `${agentSecret}.${body.id}`;
           setPhone(null);
           setKey(key);
-          setKeyModel(offer?.providers.find((p) => p.id === picked[0])?.model ?? null);
+          setKeyModel(model);
           writePending({ id: body.id, budget: body.budget, key });
+          writePendingPhone(null);
           setWaiting({ id: body.id, budget: body.budget });
           void activate(body.id, body.budget);
           return;
         }
         if (!response.ok && response.status !== 503 && response.status !== 429) {
-          setPhone((current) => (current ? { ...current, ended: true } : current));
+          stop();
           return;
         }
       } catch {
@@ -566,11 +600,12 @@ export default function BudgetConsole() {
       }
       await new Promise((resolve) => setTimeout(resolve, QR_POLL_MS));
     }
-    if (phoneRun.current === run) setPhone((current) => (current ? { ...current, ended: true } : current));
+    if (phoneRun.current === run) stop();
   }
 
   function cancelPhone() {
     phoneRun.current++;
+    writePendingPhone(null);
     setPhone(null);
   }
 
@@ -604,6 +639,20 @@ export default function BudgetConsole() {
     if (resumed.current) return;
     resumed.current = true;
     const pending = readPending();
+    // A reload while the phone wallet approves (#1375): show the same QR again and keep looking, with the same key.
+    const scanning = pending ? null : readPendingPhone();
+    if (scanning && Date.now() >= (scanning.expiresAt + QR_FIND_AFTER_END_SECONDS) * 1000) writePendingPhone(null);
+    else if (scanning) {
+      const run = ++phoneRun.current;
+      void QRCode.toDataURL(scanning.url, { margin: 1, width: 300, errorCorrectionLevel: "M" }).then(
+        (image: string) => {
+          if (phoneRun.current !== run) return;
+          setPhone({ ticket: scanning.ticket, image, url: scanning.url, expiresAt: scanning.expiresAt, landing: Date.now() >= scanning.expiresAt * 1000, ended: false });
+          void watchPhone(run, scanning.ticket, scanning.agentSecret, scanning.expiresAt, scanning.model);
+        },
+        () => writePendingPhone(null),
+      );
+    }
     if (!pending) return;
     const timer = setTimeout(() => {
       setKey(pending.key);
@@ -611,7 +660,7 @@ export default function BudgetConsole() {
       void activate(pending.id, pending.budget);
     }, 0);
     return () => clearTimeout(timer);
-    // activate only reads state setters; run once on mount.
+    // activate and watchPhone only read state setters and refs; run once on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -872,10 +921,12 @@ export default function BudgetConsole() {
                   ) : (
                     <div className={`${card} flex flex-wrap items-start gap-6`} aria-live="polite">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={phone.image} alt="Solana Pay QR code that opens this Budget from a phone wallet" width={300} height={300} className={`rounded-xl bg-white p-2 ${phone.ended ? "opacity-30" : ""}`} data-testid="budget-phone-qr" />
+                      <img src={phone.image} alt="Solana Pay QR code that opens this Budget from a phone wallet" width={300} height={300} className={`rounded-xl bg-white p-2 ${phone.ended || phone.landing ? "opacity-30" : ""}`} data-testid="budget-phone-qr" />
                       <div className="max-w-md space-y-3 text-sm leading-6 text-gray-200">
                         {phone.ended ? (
                           <p data-testid="budget-phone-ended">This QR has ended, or another wallet already used it. Nothing was opened from this page.</p>
+                        ) : phone.landing ? (
+                          <p data-testid="budget-phone-landing">This QR has ended. If you approved it on your phone just now, keep this page open: it is still looking for your Budget, for a few minutes.</p>
                         ) : (
                           <>
                             <p>Scan with a Solana Pay wallet such as Phantom or Solflare, set to {NETWORK_LABEL}. Check the amount, then approve. This page shows your agent&apos;s key once the Budget is open.</p>

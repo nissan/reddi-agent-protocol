@@ -22,7 +22,7 @@ The record is stored with `authorization.kind = "commitment"` and no signature. 
 | --- | --- | --- |
 | 1 | `POST /api/budget/v1/qr/prepare` | Checks the terms; answers an AES-GCM sealed ticket (bound to the network and program), the `solana:` link and a random agent secret. The ticket holds only the secret's SHA-256, so neither the link nor `TRY_RELAY_SECRET` gives the key back. Nothing stored. |
 | 2 | `GET/POST /api/budget/v1/qr/pay?t=` | Solana Pay transaction request. The wallet's account is the payer. The ticket is checked before any durable rate limit is counted, and the route's limits (`qr_pay`) are per client, per ticket and global, never per the wallet named in the body. The first wallet claims the ticket (durable counter in a window that holds the QR's whole life, fails closed); the same wallet asking again gets the same Budget; another wallet gets `qr_used`. Stores the pending record and answers the open with the ticket's reference key (read-only, after the program's accounts) and a display-only memo. |
-| 3 | `POST /api/budget/v1/qr/status` | The page polls; finds the transactions by reference, reads each fee payer, rebuilds the address from the ticket and answers only when a Budget exists there under RAP's program (anyone can land a transaction naming the reference). The page then calls `/activate` as usual. |
+| 3 | `POST /api/budget/v1/qr/status` | The page polls; finds the transactions by reference, oldest first, reads each fee payer, rebuilds the address from the ticket and answers only when a Budget exists there under RAP's program (anyone can land a transaction naming the reference). The page then calls `/activate` as usual. |
 
 A QR lasts 8 minutes (under the 10-minute authorization age the record must meet).
 
@@ -49,4 +49,9 @@ Fixed in this change:
 - The agent secret could be rebuilt from `TRY_RELAY_SECRET` and the ticket id; it is now random. Tickets are bound to network and program.
 - QR records are held to derived ids on every network; a claim taken by the same wallet's concurrent request no longer reports another wallet.
 
-Still to do before mainnet besides the decision: a dedicated per-network ticket secret instead of `TRY_RELAY_SECRET`; keep the key across a page reload while the open is awaited; route-level tests; re-check decimals and token program for any Token-2022 token.
+Fixed after that change:
+
+- The agent's key lived only in the page's memory until the open was found, so a reload while the phone approved lost it for good. The page now keeps the QR's ticket and key in the tab's session storage until the Budget is found, the QR ends unused or the person cancels; after a reload it shows the same QR and keeps looking. It looks for five minutes after the QR ends (it was two) and says so. Cancelling still discards the key.
+- The lookup read the reference's newest 20 transactions, so 20 cheap transactions from strangers after the payer's open hid it for good. It now lists up to 1,000 and reads them oldest first (the reference is secret until the payer's own transaction lands, so that one is first), trying at most 20 different fee payers. Left over: after a payer's failed attempt has made the reference public, 20 strangers' transactions landed before the retry still hide it.
+
+Still to do before mainnet besides the decision: a dedicated per-network ticket secret instead of `TRY_RELAY_SECRET`; route-level tests; re-check decimals and token program for any Token-2022 token.

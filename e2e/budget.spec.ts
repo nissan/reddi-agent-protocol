@@ -126,6 +126,57 @@ test.describe("/budget page", () => {
     await expect(page.getByTestId("budget-message")).toContainText("Budgets are not available right now.");
   });
 
+  test("pay with your phone: a reload while the phone approves keeps the same QR and the same key", async ({ page }) => {
+    const ID = "ab".repeat(16);
+    let prepares = 0;
+    let found = false;
+    const tickets: string[] = [];
+    await page.route("**/api/budget/v1/prepare", (route) => route.fulfill({ json: { ...OFFER, qr: true } }));
+    await page.route("**/api/budget/v1/qr/prepare", (route) => {
+      prepares++;
+      return route.fulfill({ json: { ticket: "ticket-1", agentSecret: "rap_budget_test-secret", solanaPayUrl: "solana:https%3A%2F%2Fexample.test%2Fpay%3Ft%3Dticket-1", expiresAt: Math.floor(Date.now() / 1000) + 480 } });
+    });
+    await page.route("**/api/budget/v1/qr/status", (route) => {
+      tickets.push((route.request().postDataJSON() as { ticket: string }).ticket);
+      return route.fulfill({ json: found ? { ok: true, state: "found", id: ID, budget: BUDGET, payer: PAYER } : { ok: true, state: "waiting" } });
+    });
+    await page.route("**/api/budget/v1/activate", (route) => route.fulfill({ json: { status: "open", budget: BUDGET } }));
+    await page.route("**/api/budget/v1/status**", (route) => route.fulfill({ json: { budget: view() } }));
+    await page.goto("/budget");
+
+    await page.getByTestId("budget-email").fill("payer@example.com");
+    await page.getByTestId("budget-phone-start").click();
+    await expect(page.getByTestId("budget-phone-qr")).toBeVisible();
+    await expect.poll(() => tickets.length).toBeGreaterThan(0);
+
+    // The person reloads the tab while approving on the phone: the same QR comes back, with no new one made.
+    await page.reload();
+    await expect(page.getByTestId("budget-phone-qr")).toBeVisible();
+    expect(prepares).toBe(1);
+
+    // The phone's open lands: the key is the one this page was given before the reload.
+    found = true;
+    await expect(page.getByTestId("budget-key-value")).toHaveText(`rap_budget_test-secret.${ID}`);
+    expect(new Set(tickets)).toEqual(new Set(["ticket-1"]));
+    expect(await page.evaluate(() => window.sessionStorage.getItem("rap-budget-phone"))).toBeNull();
+  });
+
+  test("pay with your phone: Cancel forgets the QR, so a reload shows the form again", async ({ page }) => {
+    await page.route("**/api/budget/v1/prepare", (route) => route.fulfill({ json: { ...OFFER, qr: true } }));
+    await page.route("**/api/budget/v1/qr/prepare", (route) =>
+      route.fulfill({ json: { ticket: "ticket-2", agentSecret: "rap_budget_test-secret", solanaPayUrl: "solana:https%3A%2F%2Fexample.test%2Fpay%3Ft%3Dticket-2", expiresAt: Math.floor(Date.now() / 1000) + 480 } }),
+    );
+    await page.route("**/api/budget/v1/qr/status", (route) => route.fulfill({ json: { ok: true, state: "waiting" } }));
+    await page.goto("/budget");
+
+    await page.getByTestId("budget-phone-start").click();
+    await expect(page.getByTestId("budget-phone-qr")).toBeVisible();
+    await page.getByTestId("budget-phone").getByRole("button", { name: "Cancel" }).click();
+    await page.reload();
+    await expect(page.getByTestId("budget-phone-start")).toBeVisible();
+    await expect(page.getByTestId("budget-phone-qr")).toHaveCount(0);
+  });
+
   test("an open Budget shows its shares, and a visitor who is not the payer cannot act", async ({ page }) => {
     await stubOffer(page);
     await page.route("**/api/budget/v1/status**", (route) => route.fulfill({ json: { budget: view() } }));
