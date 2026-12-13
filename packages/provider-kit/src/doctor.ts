@@ -403,6 +403,47 @@ async function mediaChecks(config: ProviderConfig, input: DoctorInput, fetchImpl
     else checks.push({ name: "Media model", status: "pass", detail: `ComfyUI answers (${count(queue.queue_running)} running, ${count(queue.queue_pending)} waiting). No test job was run, because it would use your GPU: try one paid job on devnet before you list` });
     return checks;
   }
+  if (media.adapter.type === "rgpu") {
+    // No test job here either: rgpu would run it on the GPU, perhaps ahead of the provider's own work.
+    const rgpu = media.adapter;
+    let health: Record<string, unknown> | undefined;
+    let status: number | undefined;
+    try {
+      const response = await fetchImpl(`${rgpu.baseUrl}/health`, { method: "GET", headers: rgpu.token ? { authorization: `Bearer ${rgpu.token}` } : {}, signal: AbortSignal.timeout(5_000) });
+      status = response.status;
+      if (response.status === 200) health = (await response.json?.()) as typeof health;
+    } catch {
+      // Said below.
+    }
+    if (status === 401) {
+      checks.push({ name: "Media model", status: "fail", detail: "rgpu refused the kit's token", fix: `Set ${rgpu.tokenEnv} to rgpu's auth token (the variable its auth.token_env names).` });
+      return checks;
+    }
+    if (!health || typeof health !== "object") {
+      checks.push({ name: "Media model", status: "fail", detail: "rgpu did not answer at media.adapter.baseUrl", fix: "Start rgpu and set media.adapter.baseUrl to its address on this machine, such as http://127.0.0.1:8777 or this machine's tailnet address and port 8777." });
+      return checks;
+    }
+    const models = health.models && typeof health.models === "object" ? (health.models as Record<string, unknown>)[media.kind] : undefined;
+    const entry = models && typeof models === "object" && !Array.isArray(models) ? (models as Record<string, unknown>)[rgpu.model] : Array.isArray(models) && models.includes(rgpu.model) ? {} : undefined;
+    if (entry === undefined) {
+      checks.push({ name: "Media model", status: "fail", detail: `rgpu does not offer ${rgpu.model} for ${media.kind}`, fix: `Set media.adapter.model to one of rgpu's ${media.kind} models (rgpu lists them at /health).` });
+      return checks;
+    }
+    // rgpu holds a kept job to the model's defaults: a longer clip or a bigger image than those is refused there.
+    const defaults = entry && typeof entry === "object" ? ((entry as { params?: Record<string, unknown> }).params ?? {}) : {};
+    if (media.kind === "video" && rgpu.fps && typeof defaults.frames === "number" && media.limits.maxSeconds * rgpu.fps + 1 > defaults.frames) {
+      checks.push({ name: "Media model", status: "fail", detail: `${rgpu.model} makes at most ${defaults.frames} frames, under ${media.limits.maxSeconds} s at ${rgpu.fps} fps`, fix: `Lower media.limits.maxSeconds to ${Math.floor((defaults.frames - 1) / rgpu.fps)} or less.` });
+      return checks;
+    }
+    const tooBig = media.kind === "image" && typeof defaults.width === "number" && typeof defaults.height === "number" ? rgpu.sizes.filter((size) => { const [w, h] = size.split("x").map(Number) as [number, number]; return w * h > (defaults.width as number) * (defaults.height as number) || Math.max(w, h) > Math.max(defaults.width as number, defaults.height as number); }) : [];
+    if (tooBig.length > 0) {
+      checks.push({ name: "Media model", status: "fail", detail: `rgpu will not make ${tooBig.join(", ")} with ${rgpu.model}: bigger than its default ${String(defaults.width)}x${String(defaults.height)}`, fix: "Take those sizes out of media.adapter.sizes." });
+      return checks;
+    }
+    const jobs = health.jobs && typeof health.jobs === "object" ? (health.jobs as Record<string, unknown>) : {};
+    checks.push({ name: "Media model", status: "pass", detail: `rgpu offers ${rgpu.model} (${Number(jobs.running) || 0} running, ${Number(jobs.queued) || 0} waiting). No test job was run, because it would use your GPU: try one paid job on devnet before you list` });
+    return checks;
+  }
   if (media.adapter.type === "command" && !existsSync(media.adapter.command)) {
     checks.push({ name: "Media model", status: "fail", detail: "the program media.adapter.command names is not there", fix: "Set media.adapter.command to the full path of the program that makes your results (the interpreter, such as python3, with your script in args)." });
     return checks;
