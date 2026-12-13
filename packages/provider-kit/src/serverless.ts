@@ -88,6 +88,7 @@ export function createServerlessProvider(options: ServerlessProviderOptions): Se
   // Media jobs keep their files and their queue on this machine's disk, across requests.
   if (config.media) return { ok: false, message: "media jobs are not offered on a serverless host: run the provider with rap-provider start" };
   if (config.sessions.enabled) return { ok: false, message: "sessions are not offered on a serverless host yet: set sessions.enabled to false" };
+  if (config.upto.enabled) return { ok: false, message: "standard upto payments are not offered on a serverless host yet: set payments.upto.enabled to false" };
   if (config.exact.enabled) return { ok: false, message: "standard exact payments are not offered on a serverless host yet: set payments.exact.enabled to false" };
   if (config.mppCharge.enabled) return { ok: false, message: "MPP charge payments are not offered on a serverless host yet: set payments.mppCharge.enabled to false" };
   if (config.refundAccountsPerDay > 0) return { ok: false, message: "refundAccountSubsidy is not offered on a serverless host yet: its daily bound is counted per instance" };

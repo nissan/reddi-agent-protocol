@@ -297,6 +297,7 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
     : { name: "Payment memory", status: "fail", detail: `${replayDirectory} cannot be written`, fix: "Set replayFile to a path this process can write, on a disk that survives restarts." });
 
   for (const check of directPaymentChecks(config, { walletLamports, usualAccount, canWrite: input.canWrite ?? defaultCanWrite, mppPackages: input.mppPackages ?? mppPackagesReady })) add(check);
+  for (const check of uptoChecks(config, { walletLamports, usualAccount, canWrite: input.canWrite ?? defaultCanWrite })) add(check);
 
   return done();
 }
@@ -307,6 +308,36 @@ export async function runDoctor(input: DoctorInput): Promise<{ ok: boolean; chec
  * transfer the provider's wallet sponsors and submits, straight into the
  * wallet's own token account, recorded in a file so a restart can still refund.
  */
+/** SOL a channel holds from the provider wallet while its call runs: the channel's rent and its token account's, plus the fees of the open and the close. Measured on devnet. */
+export const UPTO_CHANNEL_FLOAT_LAMPORTS = 1_760_000n;
+
+/**
+ * Standard `upto` payments (`payments.upto`): what the rail is, the token
+ * account its payout and fee use, whether the wallet's SOL covers the rent of
+ * the channels it may hold at once, and whether the channel record can be
+ * written. Nothing is listed when it is off.
+ */
+function uptoChecks(config: ProviderConfig, seen: { walletLamports: bigint | undefined; usualAccount: string | undefined; canWrite: (directory: string) => boolean }): DoctorCheck[] {
+  if (!config.upto.enabled) return [];
+  const checks: DoctorCheck[] = [];
+  checks.push({ name: "Standard upto payments", status: "pass", detail: "on: a buyer deposits the most a call can cost into a payment channel, and this provider is paid what the call used, with the RAP fee in the same transaction and the rest back to the buyer. These calls have no judge and no rating; RAP escrow and Budgets keep those" });
+  if (seen.usualAccount !== undefined && seen.usualAccount !== "ready") {
+    checks.push({ name: "Standard upto account", status: "fail", detail: `a channel pays only into this wallet's own ${config.terms.price.currency} token account, and the RAP fee leaves from it; it is not usable (${seen.usualAccount}), so no channel could be closed for payment`, fix: "Fix the token account above, or turn payments.upto off until it is fixed." });
+  }
+  if (seen.walletLamports !== undefined) {
+    const channels = seen.walletLamports / UPTO_CHANNEL_FLOAT_LAMPORTS;
+    const limit = BigInt(config.upto.maxOpenChannels);
+    checks.push(channels >= limit
+      ? { name: "Standard upto rent", status: "pass", detail: `this wallet fronts about ${sol(UPTO_CHANNEL_FLOAT_LAMPORTS)} for each open channel and gets most of it back about ten minutes later; it holds enough for the ${limit} channels payments.upto.maxOpenChannels allows at once` }
+      : { name: "Standard upto rent", status: "warn", detail: `this wallet fronts about ${sol(UPTO_CHANNEL_FLOAT_LAMPORTS)} for each open channel and gets most of it back about ten minutes later; it holds enough for about ${channels} at once, and payments.upto.maxOpenChannels allows ${limit}`, fix: `Send SOL to ${config.wallet}, or lower payments.upto.maxOpenChannels: a wallet that runs out of SOL can open no channel and close none.` });
+  }
+  const directory = dirname(resolve(config.upto.file));
+  checks.push(seen.canWrite(directory)
+    ? { name: "Standard upto record", status: "pass", detail: `channels are recorded in ${config.upto.file}, so a restart closes a channel left open and takes its rent back` }
+    : { name: "Standard upto record", status: "fail", detail: `${directory} cannot be written, so a channel left open by a stop would not be closed at the next start and its rent would stay out`, fix: "Set payments.upto.file to a path this process can write, on a disk that survives restarts." });
+  return checks;
+}
+
 function directPaymentChecks(
   config: ProviderConfig,
   seen: { walletLamports: bigint | undefined; usualAccount: string | undefined; canWrite: (directory: string) => boolean; mppPackages: () => { ok: true } | { ok: false; message: string } },

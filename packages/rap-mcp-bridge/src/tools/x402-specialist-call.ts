@@ -1,5 +1,7 @@
 import { Connection } from "@solana/web3.js";
 import {
+  assertEndpointAllowed,
+  validateDevnetUsdcChallenge,
   challengeFromX402RequestHeader,
   createSolanaDevnetUsdcPaymentClient,
   devnetUsdcPaymentProofHeaders,
@@ -8,7 +10,7 @@ import {
   type DevnetUsdcPaymentClient,
 } from "@redditech/x402-solana";
 import type { BridgeConfig } from "../config.js";
-import { sha256Json } from "../hash.js";
+import { matchesStoredHash, sha256Json } from "../hash.js";
 import type { BridgeStore, X402SpecialistReceipt } from "../store.js";
 
 export type PrepareX402SpecialistCallArgs = {
@@ -74,10 +76,11 @@ export function verifyX402SpecialistReceipt(args: { receiptId?: string; idempote
 export async function executeX402SpecialistCall(args: ExecuteX402SpecialistCallArgs, config: BridgeConfig, store: BridgeStore, deps?: { client?: DevnetUsdcPaymentClient; fetch?: FetchLike }): Promise<X402SpecialistReceipt> {
   assertLiveSpecialistConfig(config);
   const requestBodyJson = JSON.stringify(args.body);
-  const requestHash = sha256Json({ endpoint: args.endpoint, body: JSON.parse(requestBodyJson), maxUsdcMicroUnits: args.maxUsdcMicroUnits });
+  const request = { endpoint: args.endpoint, body: JSON.parse(requestBodyJson), maxUsdcMicroUnits: args.maxUsdcMicroUnits };
+  const requestHash = sha256Json(request);
   const existing = store.getX402SpecialistReceiptByIdempotency(args.idempotencyKey);
   if (existing) {
-    if (existing.requestHash !== requestHash) throw new Error("idempotency_key_conflict");
+    if (!matchesStoredHash(existing.requestHash, request)) throw new Error("idempotency_key_conflict");
     const storedPayTo = String(existing.receipt.paymentReceipt.payTo ?? "");
     if (args.expectedPayTo && storedPayTo !== args.expectedPayTo) {
       throw new Error(`x402_stored_receipt_payee_mismatch:${storedPayTo}`);
@@ -87,16 +90,25 @@ export async function executeX402SpecialistCall(args: ExecuteX402SpecialistCallA
   const fetcher = deps?.fetch ?? (globalThis.fetch as unknown as FetchLike | undefined);
   if (!fetcher) throw new Error("fetch_unavailable");
   const body = requestBodyJson;
-  const unpaid = await fetcher(args.endpoint, { method: "POST", headers: { "content-type": "application/json" }, body });
-  if (unpaid.status !== 402) throw new Error(`expected_x402_challenge_status_402:${unpaid.status}`);
-  const x402RequestHeader = unpaid.headers.get("x402-request");
-  if (!x402RequestHeader) throw new Error("missing_x402_request_header");
-  const challenge = challengeFromX402RequestHeader(x402RequestHeader);
-  if (args.expectedPayTo && challenge.payTo !== args.expectedPayTo) {
-    throw new Error(`x402_challenge_payee_mismatch:${challenge.payTo}`);
+  if (args.approvalPhrase !== "EXECUTE_DEVNET_X402_SPECIALIST_CALL") throw new Error("missing_devnet_x402_specialist_call_approval_phrase");
+  assertEndpointAllowed(args.endpoint, config.specialistEndpointAllowlist);
+  const step = "x402:" + args.idempotencyKey;
+  const payment = paymentConfig(config, args.maxUsdcMicroUnits);
+  let receipt = store.previous<Awaited<ReturnType<typeof executeDevnetUsdcPayment>>>(step, requestHash);
+  if (!receipt) {
+    const unpaid = await fetcher(args.endpoint, { method: "POST", headers: { "content-type": "application/json" }, body });
+    if (unpaid.status !== 402) throw new Error(`expected_x402_challenge_status_402:${unpaid.status}`);
+    const header = unpaid.headers.get("x402-request");
+    if (!header) throw new Error("missing_x402_request_header");
+    const challenge = challengeFromX402RequestHeader(header);
+    if (challenge.endpoint !== args.endpoint) throw new Error("x402_challenge_endpoint_mismatch");
+    if (args.expectedPayTo && challenge.payTo !== args.expectedPayTo) throw new Error(`x402_challenge_payee_mismatch:${challenge.payTo}`);
+    validateDevnetUsdcChallenge(challenge, payment);
+    const client = deps?.client ?? createSolanaDevnetUsdcPaymentClient(new Connection(config.devnetRpcUrl, "confirmed"));
+    receipt = await store.once(step, requestHash, () =>
+      executeDevnetUsdcPayment({ challenge, config: payment, client, approvalPhrase: args.approvalPhrase }));
   }
-  const paymentClient = deps?.client ?? createSolanaDevnetUsdcPaymentClient(new Connection(config.devnetRpcUrl, "confirmed"));
-  const receipt = await executeDevnetUsdcPayment({ challenge, config: paymentConfig(config, args.maxUsdcMicroUnits), client: paymentClient, approvalPhrase: args.approvalPhrase });
+  if (args.expectedPayTo && receipt.payTo !== args.expectedPayTo) throw new Error("x402_stored_receipt_payee_mismatch");
   // The provider serves a direct payment only to a request signed by the wallet that paid.
   const proof = await devnetUsdcPaymentProofHeaders({ receipt, body, walletKeypairPath: paymentConfig(config).walletKeypairPath });
   const paid = await fetcher(args.endpoint, { method: "POST", headers: { "content-type": "application/json", "x402-payment": JSON.stringify(receipt), ...proof }, body });

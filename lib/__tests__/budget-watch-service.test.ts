@@ -311,3 +311,56 @@ describe("Budget watcher timer and outside monitor (Cloudflare Worker)", () => {
     log.mockRestore();
   });
 });
+
+describe("Budget pass persistence and cleanup", () => {
+  const pending = (id: string, network = "solana-mainnet-beta", age = 3601) =>
+    ({ id, network, spenderKey: "02" + "a".repeat(64), status: "pending", version: 1, authorization: { issuedAt: NOW / 1000 - age } }) as SpenderRecord;
+
+  it.each(["reject", "missing"])("reports heartbeat failure (%s)", async (mode) => {
+    const c = ctx();
+    const last = new Date(NOW - 1000).toISOString();
+    await c.store.markWatched(last, c.network);
+    c.store.markWatched = async () => {
+      if (mode === "reject") throw new Error("offline");
+      return false;
+    };
+    const res = await call(c);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ complete: false, passError: "heartbeat_write_failed" });
+    expect(await c.store.watchedAt(c.network)).toBe(last);
+  });
+
+  it("filters before limiting and preserves the exact expiry boundary", async () => {
+    const c = ctx();
+    for (let i = 0; i < 200; i++) c.store.records.set(String(i), pending(String(i), "solana-devnet"));
+    c.store.records.set("local", pending("local"));
+    c.store.records.set("fresh", pending("fresh", c.network, 3600));
+    expect(await (await call(c)).json()).toMatchObject({ ok: true, expiredPending: 1 });
+    expect(c.store.records.get("local")?.status).toBe("closed");
+    expect(c.store.records.get("fresh")?.status).toBe("pending");
+    expect(c.store.records.get("0")?.status).toBe("pending");
+  });
+
+  it("reports partial cleanup and retries without overwriting concurrent changes", async () => {
+    const c = ctx();
+    for (const id of ["a", "b", "c"]) c.store.records.set(id, pending(id));
+    const update = c.store.update.bind(c.store);
+    c.store.update = async (r) => r.id === "a" ? update(r) : { ok: false, code: r.id === "b" ? "conflict" : "store_unavailable" };
+    const res = await call(c);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ passError: "pending_cleanup_failed", expiredPending: 1 });
+    expect(await c.store.watchedAt(c.network)).toBeUndefined();
+    expect(c.store.records.get("b")?.status).toBe("pending");
+    c.store.update = update;
+    expect(await (await call(c)).json()).toMatchObject({ ok: true, expiredPending: 2 });
+  });
+
+  it("distinguishes a failed pending scan from an empty queue", async () => {
+    const c = ctx();
+    c.store.withStatus = async (statuses) => {
+      if (statuses.includes("pending")) throw new Error("offline");
+      return [];
+    };
+    expect(await (await call(c)).json()).toMatchObject({ ok: false, passError: "pending_cleanup_failed" });
+  });
+});

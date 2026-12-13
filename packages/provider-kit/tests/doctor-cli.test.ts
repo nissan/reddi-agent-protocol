@@ -262,6 +262,38 @@ test("init --media writes a speech, image or video provider's config that parses
   assert.match(bad.err[0], /--media must be speech, image or video/);
 });
 
+test("standard upto: nothing is added while it is off, and its account, rent and record each have a line when it is on", async () => {
+  const run = (file: Record<string, unknown>, extra: Partial<Parameters<typeof runDoctor>[0]> = {}, chain = fakeChain(null)) =>
+    runDoctor({ config: config(file as never), chain, key, fetchImpl: okFetch, canWrite: () => true, ...extra });
+  const names = ["Standard upto payments", "Standard upto account", "Standard upto rent", "Standard upto record"];
+
+  const off = await run({});
+  assert.deepEqual(off.checks.filter((c) => names.includes(c.name)), []);
+
+  // The test wallet holds 0.05 SOL: enough rent for 28 channels at once.
+  const on = await run({ payments: { upto: { enabled: true, maxOpenChannels: 20 } } });
+  assert.deepEqual(names.map((n) => statusOf(on, n)), ["pass", undefined, "pass", "pass"], formatDoctor(on));
+  assert.match(on.checks.find((c) => c.name === "Standard upto payments")!.detail, /no judge and no rating/);
+  // It adds none of the fixed-price rails' lines.
+  assert.equal(statusOf(on, "Standard payments"), undefined);
+
+  const tight = await run({ payments: { upto: { enabled: true } } });
+  const rent = tight.checks.find((c) => c.name === "Standard upto rent")!;
+  assert.deepEqual([rent.status, tight.ok], ["warn", true]);
+  assert.match(rent.detail, /about 28 at once, and payments\.upto\.maxOpenChannels allows 50/);
+
+  const noDisk = await run({ payments: { upto: { enabled: true, maxOpenChannels: 20, file: "/nowhere/upto.jsonl" } } }, { canWrite: (directory) => directory !== dirname(resolve("/nowhere/upto.jsonl")) });
+  assert.deepEqual([statusOf(noDisk, "Standard upto record"), noDisk.ok], ["fail", false]);
+
+  // A channel pays only into the wallet's own token account, whatever recovery account escrow payouts use.
+  const frozen = fakeChain(null);
+  frozen.accounts.set(ata(provider.publicKey).toBase58(), tokenAccount(provider.publicKey, 2));
+  const recovery = Keypair.generate().publicKey;
+  frozen.accounts.set(recovery.toBase58(), tokenAccount(provider.publicKey));
+  const frozenRun = await run({ payoutAccount: recovery.toBase58(), payments: { upto: { enabled: true, maxOpenChannels: 20 } } }, {}, frozen);
+  assert.deepEqual([statusOf(frozenRun, "Standard upto account"), frozenRun.ok], ["fail", false], formatDoctor(frozenRun));
+});
+
 test("a System One provider's model line comes from one unpaid test decision", async () => {
   const systemOne = { upstream: { provider: "systemone", baseUrl: "http://127.0.0.1:11434/v1", model: "clef-flash" }, decision: { answers: "boolean", question: "Is this safe to act on?" }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true } };
   const sent: { url: string; body: { model: string; questions: Record<string, { type: string }> } }[] = [];

@@ -159,7 +159,7 @@ export async function handleWatchCron(req: Request, ctx: WatcherContext): Promis
   const errors = reports.filter((r) => r.error);
   const ok = reports.complete !== false && errors.length === 0 && !reports.operatorAlertsUndelivered;
   return json(
-    { ok, network: ctx.network, complete: reports.complete !== false, operatorAlertsUndelivered: reports.operatorAlertsUndelivered === true, budgets: reports.length, errors: errors.length, alerts: reports.reduce((n, r) => n + r.alerts.length, 0), reports },
+    { ok, network: ctx.network, passError: reports.passError, expiredPending: reports.expiredPending, complete: reports.complete !== false, operatorAlertsUndelivered: reports.operatorAlertsUndelivered === true, budgets: reports.length, errors: errors.length, alerts: reports.reduce((n, r) => n + r.alerts.length, 0), reports },
     ok ? 200 : 503,
   );
 }

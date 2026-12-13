@@ -59,6 +59,7 @@ export const DEFAULT_REPLAY_FILE = ".rap-provider/accepted-escrows.log";
 export const DEFAULT_SESSION_FILE = ".rap-provider/sessions.jsonl";
 export const DEFAULT_BUDGET_FILE = ".rap-provider/budgets.jsonl";
 export const DEFAULT_EXACT_FILE = ".rap-provider/exact-payments.jsonl";
+export const DEFAULT_UPTO_FILE = ".rap-provider/upto-channels.jsonl";
 /** Slots in a minute at 400 ms a slot. */
 const SLOTS_PER_MINUTE = 150n;
 export const DEFAULT_PORT = 8787;
@@ -279,8 +280,18 @@ export interface ProviderConfigFile {
    * refund when the model fails and the same limits. It needs
    * `@solana/pay-kit` and `mppx` installed beside the kit, at the versions the
    * kit names. Its payments are recorded in `payments.exact.file`.
+   *
+   * `upto` is the standard x402 `upto` scheme: the buyer deposits the most
+   * the call can cost into a Solana Foundation payment channel, and after the
+   * answer this provider claims only what the call used, sends the RAP fee in
+   * that same transaction, and the rest goes back to the buyer. This provider
+   * pays the network fees and fronts each channel's rent for about ten
+   * minutes. No judge and no rating. USDC chat providers only.
+   * `maxOpenChannels` (default 50) stops new offers while that many channels
+   * still hold this wallet's rent; `file` records every channel, so one left
+   * open by a stop is closed and its deposit returned at the next start.
    */
-  payments?: { exact?: { enabled?: boolean; maxFailedSettlesPerHour?: number; file?: string }; mppCharge?: { enabled?: boolean; maxFailedSettlesPerHour?: number } };
+  payments?: { exact?: { enabled?: boolean; maxFailedSettlesPerHour?: number; file?: string }; mppCharge?: { enabled?: boolean; maxFailedSettlesPerHour?: number }; upto?: { enabled?: boolean; maxFailedSettlesPerHour?: number; maxOpenChannels?: number; file?: string } };
   budgets?: { enabled?: boolean; minReservation?: string; reserveCalls?: number; acceptedJudges?: string[]; minOpenMinutes?: number; file?: string; maxReservesPerHour?: number; maxPriorityFeeLamports?: number; maxFrontedRent?: string; maxPayerAccountsPerDay?: number };
   /**
    * The Solana Agent Registry (ERC-8004 on Solana). `asset` is this provider's
@@ -345,6 +356,8 @@ export interface ProviderConfig {
   exact: { enabled: boolean; maxFailedSettlesPerHour: number; file: string };
   /** MPP `charge` payments (`payments.mppCharge`). Off unless switched on. */
   mppCharge: { enabled: boolean; maxFailedSettlesPerHour: number };
+  /** Standard x402 `upto` payments (`payments.upto`). Off unless switched on. */
+  upto: { enabled: boolean; maxFailedSettlesPerHour: number; maxOpenChannels: number; file: string };
   /** Exact browser origins allowed to call the provider. Empty: none. */
   cors: { allowOrigins: string[] };
   port: number;
@@ -737,6 +750,20 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
     if (file.media !== undefined) errors.push("payments.mppCharge.enabled: a media provider does not take MPP charge payments yet");
     if (file.decision !== undefined) errors.push("payments.mppCharge.enabled: a decision provider does not take MPP charge payments yet");
   }
+  const uptoRaw = paymentsRaw?.upto === undefined ? {} : isRecord(paymentsRaw.upto) ? paymentsRaw.upto : undefined;
+  if (!uptoRaw) errors.push("payments.upto: must be an object");
+  if (uptoRaw?.enabled !== undefined && typeof uptoRaw.enabled !== "boolean") errors.push("payments.upto.enabled: must be true or false");
+  const uptoEnabled = uptoRaw?.enabled === true;
+  const uptoMaxFailedSettlesPerHour = uptoRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(uptoRaw.maxFailedSettlesPerHour);
+  if (!Number.isSafeInteger(uptoMaxFailedSettlesPerHour) || uptoMaxFailedSettlesPerHour < 1 || uptoMaxFailedSettlesPerHour > 1_000) errors.push("payments.upto.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
+  const uptoMaxOpenChannels = uptoRaw?.maxOpenChannels === undefined ? 50 : Number(uptoRaw.maxOpenChannels);
+  if (!Number.isSafeInteger(uptoMaxOpenChannels) || uptoMaxOpenChannels < 1 || uptoMaxOpenChannels > 10_000) errors.push("payments.upto.maxOpenChannels: must be a whole number from 1 to 10000");
+  if (uptoEnabled) {
+    // A channel in USDC for a chat call. The other kinds of provider are paid in ways this rail does not carry yet.
+    if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.upto.enabled: standard upto payments are in USDC only for now");
+    if (file.media !== undefined) errors.push("payments.upto.enabled: a media provider does not take standard upto payments yet");
+    if (file.decision !== undefined) errors.push("payments.upto.enabled: a decision provider does not take standard upto payments yet");
+  }
   const corsRaw = file.cors === undefined ? {} : isRecord(file.cors) ? file.cors : undefined;
   if (!corsRaw) errors.push("cors: must be an object");
   const originsRaw = corsRaw?.allowOrigins === undefined ? [] : corsRaw.allowOrigins;
@@ -800,6 +827,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       budgets: { enabled: budgetsRaw?.enabled === true, minReservationBaseUnits, reserveCalls, acceptedJudges, minOpenSlots: BigInt(minOpenMinutes) * SLOTS_PER_MINUTE, file: text(budgetsRaw?.file) || DEFAULT_BUDGET_FILE, maxReservesPerHour, maxPriorityFeeLamports: BigInt(maxPriorityFeeLamports), maxFrontedRentLamports, maxPayerAccountsPerDay },
       exact: { enabled: exactEnabled, maxFailedSettlesPerHour, file: text(exactRaw?.file) || DEFAULT_EXACT_FILE },
       mppCharge: { enabled: mppEnabled, maxFailedSettlesPerHour: mppMaxFailedSettlesPerHour },
+      upto: { enabled: uptoEnabled, maxFailedSettlesPerHour: uptoMaxFailedSettlesPerHour, maxOpenChannels: uptoMaxOpenChannels, file: text(uptoRaw?.file) || DEFAULT_UPTO_FILE },
       cors: { allowOrigins },
       port,
     },

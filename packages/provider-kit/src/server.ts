@@ -6,6 +6,7 @@ import { createProviderChain, type ProviderChain } from "./chain.js";
 import { tokenTerms, type ProviderConfig } from "./config.js";
 import { createProviderHandler } from "./handler.js";
 import { EXACT_OFFER_SECONDS, FileExactJournal, referenceExactSettler, type ExactSettler } from "./exact.js";
+import { FileUptoJournal, referenceUptoDesk, type UptoDesk } from "./upto.js";
 import { Connection } from "@solana/web3.js";
 import { referenceMppChargeDesk, type MppChargeDesk, type MppSignatureStatus } from "./mpp-charge.js";
 import { SOLANA_GENESIS_HASHES, solanaCaip2 } from "@redditech/x402-solana";
@@ -162,9 +163,27 @@ export async function startProvider(config: ProviderConfig, options: { log?: (ev
       return { ok: false, message: error instanceof Error ? `payments.mppCharge: ${error.message}` : "MPP charge payments could not be set up" };
     }
   }
-  const handler = createProviderHandler(config, { chain, upstream: media?.upstream ?? upstreamFor(config), ...(media ? { media } : {}), replayStore, pendingSettles, ...(sessions ? { sessions } : {}), ...(budgetSlices ? { budgetSlices } : {}), ...(exact ? { exact: exact.settler } : {}), ...(directJournal ? { exactJournal: directJournal } : {}), ...(mppCharge ? { mppCharge } : {}), signMessage: key.key.signMessage, log: options.log });
+  // Standard x402 `upto` payments, only when switched on: the reference facilitator checks and sends each channel open, with this wallet as fee payer.
+  let upto: { desk: UptoDesk; journal: FileUptoJournal } | undefined;
+  if (config.upto.enabled) {
+    try {
+      const journal = new FileUptoJournal(config.upto.file);
+      // A channel is offered for the model's longest answer plus three minutes. The facilitator refuses a longer one.
+      const desk = await referenceUptoDesk({ secretKey: key.key.keypair.secretKey, rpcUrl: config.rpcUrl, caip2: solanaCaip2(config.genesisHash ?? SOLANA_GENESIS_HASHES[config.network]), maxChannelLifetimeSeconds: Math.ceil(config.upstream.timeoutMs / 1000) + 240 });
+      upto = { desk, journal };
+    } catch (error) {
+      sessionStore?.close();
+      budgetSlices?.close();
+      pendingSettles.close();
+      replayStore.close();
+      return { ok: false, message: error instanceof Error ? `payments.upto: ${error.message}` : "standard upto payments could not be set up" };
+    }
+  }
+  const handler = createProviderHandler(config, { chain, upstream: media?.upstream ?? upstreamFor(config), ...(media ? { media } : {}), replayStore, pendingSettles, ...(sessions ? { sessions } : {}), ...(budgetSlices ? { budgetSlices } : {}), ...(exact ? { exact: exact.settler } : {}), ...(directJournal ? { exactJournal: directJournal } : {}), ...(mppCharge ? { mppCharge } : {}), ...(upto ? { upto: upto.desk, uptoJournal: upto.journal } : {}), signMessage: key.key.signMessage, log: options.log });
   // An exact payment taken before a stop and never answered goes back to its payer.
   if (exact || mppCharge) void handler.refundUnservedExact().then((done) => { if (done.length > 0) options.log?.({ event: "exact_unserved_refunds", done }); }).catch(() => undefined);
+  // A channel left open by a stop is closed at zero, so its buyer has the deposit back; a claim that was signed is looked up.
+  if (upto) void handler.sweepUpto().then((done) => { if (done.length > 0) options.log?.({ event: "upto_channels_swept", done }); }).catch(() => undefined);
   const server = serve(handler, config.publicUrl);
   // Settles idle sessions, closing ones, and any near its refund window, including those restored above,
   // and looks again at single-call settles whose outcome was not known.
@@ -172,7 +191,7 @@ export async function startProvider(config: ProviderConfig, options: { log?: (ev
   const sweep = setInterval(() => {
     if (sweeping) return;
     sweeping = true;
-    Promise.all([handler.settleDueSessions().catch(() => undefined), handler.settleDueBudgets().catch(() => undefined), handler.reconcileExact().catch(() => undefined)]).finally(() => {
+    Promise.all([handler.settleDueSessions().catch(() => undefined), handler.settleDueBudgets().catch(() => undefined), handler.reconcileExact().catch(() => undefined), handler.sweepUpto().catch(() => undefined)]).finally(() => {
       sweeping = false;
     });
   }, SESSION_SWEEP_MS);
