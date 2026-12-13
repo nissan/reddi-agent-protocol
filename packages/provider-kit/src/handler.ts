@@ -53,6 +53,19 @@ import {
   quoteMeteredCall,
   readMeteredPaymentHeader,
   lockMatchesSession,
+  encodePaymentRequired,
+  encodePaymentResponse,
+  PAYMENT_REQUIRED_HEADER,
+  PAYMENT_RESPONSE_HEADER,
+  PAYMENT_SIGNATURE_HEADER,
+  rapEscrowRequirements,
+  readRapEscrowPayment,
+  solanaCaip2,
+  decimalToBaseUnits,
+  SESSION_DELEGATION_HEADER,
+  SESSION_SIGNATURE_HEADER,
+  SESSION_SEQUENCE_HEADER,
+  SESSION_HEADER,
   readSessionHeaders,
   recordedInstruction,
   sessionCallAction,
@@ -88,7 +101,7 @@ import { createBusyProbe, type BusyProbe } from "./busy.js";
 import { MemoryHeldAnswerStore, MemoryLockLease, type HeldAnswerStore, type HeldCall, type LockLease } from "./state.js";
 import { MEDIA_PATH_PREFIX, mediaMetadata } from "./media.js";
 import { DECISION_TOKENS_PER_UNIT, DecisionInvalidError, decisionInputChars, decisionMessages, decisionMetadata, decisionResponseFormat, decisionState, readDecision, readSystemOneAnswer, systemOneQuestion } from "./decision.js";
-import { BUDGET_PAYMENT_HEADER, budgetLeaseKey, budgetSweepKey, createBudgetDesk, MemoryBudgetSliceStore, type BudgetSliceStore } from "./budgets.js";
+import { BUDGET_PAYMENT_HEADER, BUDGET_RESERVE_HEADER, BUDGET_SIGNATURE_HEADER, budgetLeaseKey, budgetSweepKey, createBudgetDesk, MemoryBudgetSliceStore, type BudgetSliceStore } from "./budgets.js";
 import { reservationAddress } from "@redditech/x402-solana/budget";
 import { decodePauseState, PAUSE_STATE_LEN, PAUSED_MESSAGE, pauseAddress } from "@redditech/x402-solana/pause";
 import { readBudgetPaymentHeader } from "@redditech/x402-solana/budget-provider";
@@ -137,10 +150,10 @@ const JSON_HEADERS = { "content-type": "application/json; charset=utf-8" };
 const CORS_PREFLIGHT_HEADERS = {
   "access-control-allow-methods": "GET, HEAD, POST, OPTIONS",
   // `range` is for a media provider's result files, which a page may fetch in parts.
-  "access-control-allow-headers": "content-type, range, x402-payment, x-payment, x402-session-sequence, x402-budget, x402-budget-signature, x402-budget-reserve",
+  "access-control-allow-headers": "content-type, range, payment-signature, x402-payment, x-payment, x402-session-sequence, x402-budget, x402-budget-signature, x402-budget-reserve",
   "access-control-max-age": "600",
 };
-const CORS_EXPOSE_HEADERS = "x-reddi-provider-receipt, x-reddi-session-receipt, x-reddi-session-state, x402-request, retry-after, content-length, content-range, accept-ranges";
+const CORS_EXPOSE_HEADERS = "x-reddi-provider-receipt, x-reddi-session-receipt, x-reddi-session-state, x402-request, payment-required, payment-response, retry-after, content-length, content-range, accept-ranges";
 const corsHeaders = (origin: string) => ({ "access-control-allow-origin": origin, "access-control-expose-headers": CORS_EXPOSE_HEADERS, vary: "Origin" });
 const MAX_RECEIPT_HEADER_CHARS = 4096;
 /** How long the answer of a call whose settle outcome is not known is held for the buyer to collect. */
@@ -213,6 +226,15 @@ export interface ProviderDeps {
 
 const sha256Hex = (text: string) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
 
+/** What the paid-call path leaves for the x402 version 2 wrapper: the offer as a header, and why a version 2 payment was refused unread. */
+interface X402V2Slot {
+  required?: (error?: string) => string;
+  refusal?: { code: string; message: string };
+}
+
+/** Headers that carry a payment or its signatures in RAP's own form. None may ride with `PAYMENT-SIGNATURE`. */
+const X402_V2_EXCLUSIVE_HEADERS = ["x402-payment", "x-payment", SESSION_DELEGATION_HEADER, SESSION_SIGNATURE_HEADER, SESSION_SEQUENCE_HEADER, SESSION_HEADER, BUDGET_PAYMENT_HEADER, BUDGET_SIGNATURE_HEADER, BUDGET_RESERVE_HEADER];
+
 function json(status: number, body: Record<string, unknown>, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...JSON_HEADERS, ...headers } });
 }
@@ -260,6 +282,8 @@ export function providerMetadata(config: ProviderConfig): Record<string, unknown
     description: config.description,
     walletAddress: config.wallet,
     network: config.network,
+    // The same network as an x402 version 2 (CAIP-2) id.
+    caip2: solanaCaip2(config.genesisHash ?? SOLANA_GENESIS_HASHES[config.network]),
     endpoint: `${config.publicUrl}/v1/chat/completions`,
     model: config.model,
     acceptingPayments: !config.paused,
@@ -334,6 +358,7 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
   const log = deps.log ?? (() => undefined);
   // Payers sign for one network, named by its genesis hash: the one this provider checks its RPC is on.
   const signingGenesisHash = config.genesisHash ?? SOLANA_GENESIS_HASHES[config.network];
+  const signingCaip2 = solanaCaip2(signingGenesisHash);
   // The cluster is checked before the first lock is trusted, and again after any failure.
   let clusterConfirmed = false;
   // Buyer token accounts this provider paid to create today (UTC), against the operator's daily bound.
@@ -1253,7 +1278,73 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     return json(200, { session: sessionSummary(state), ...(kept?.receipt ? { closing: { summary: kept.summary, receipt: kept.receipt } } : {}) });
   }
 
+  /**
+   * x402 version 2 (#1428). A request that pays with `PAYMENT-SIGNATURE` is
+   * turned into the headers RAP's own client sends and goes down the same
+   * path: one lock check, one replay store, one settle, whichever header
+   * named the lock. Nothing here accepts or moves money.
+   */
   async function paidChat(request: Request): Promise<Response> {
+    const x402: X402V2Slot = {};
+    const value = request.headers.get(PAYMENT_SIGNATURE_HEADER);
+    if (value === null) return lockOrBudgetChat(request, x402);
+    // One payment a request. No guessing which of two the buyer meant.
+    const other = X402_V2_EXCLUSIVE_HEADERS.find((name) => request.headers.has(name));
+    if (other) return refuse(400, "invalid_request", `Pay a call with PAYMENT-SIGNATURE or with ${other}, not both. Nothing was accepted.`, { charged: false });
+    const headers = new Headers(request.headers);
+    headers.delete(PAYMENT_SIGNATURE_HEADER);
+    // A SOL provider has no mint: no payment matches, and the path below says it is paid from Budgets only.
+    const read = readRapEscrowPayment(value, { network: signingCaip2, asset: isSolTerms(terms) ? "" : terms.mint.toBase58(), payTo: terms.payee.toBase58() });
+    if (!read.ok) {
+      // Refused before any account is read. The answer is the price again, with why.
+      x402.refusal = { code: read.reason, message: `${read.message} Nothing was accepted or charged.` };
+      return lockOrBudgetChat(new Request(request, { headers }), x402);
+    }
+    headers.set("x402-payment", JSON.stringify({ settlement: "metered-escrow", escrow: read.payload.escrow, payer: read.payload.payer, nonce: read.payload.nonce }));
+    headers.set(SESSION_DELEGATION_HEADER, read.payload.delegation);
+    headers.set(SESSION_SIGNATURE_HEADER, read.payload.signature);
+    const response = await lockOrBudgetChat(new Request(request, { headers }), x402);
+    return x402V2Answer(response, read.payload.payer, x402);
+  }
+
+  /** The version 2 headers on the answer to a `PAYMENT-SIGNATURE` call. The body and the receipt are untouched. */
+  async function x402V2Answer(response: Response, payer: string, x402: X402V2Slot): Promise<Response> {
+    let body: { error?: { code?: unknown }; charged?: unknown; refundSignature?: unknown; reddi?: { metered?: { settleSignature?: unknown; charged?: unknown; refund?: unknown; fee?: unknown; currency?: unknown } } } | undefined;
+    try {
+      body = (await response.clone().json()) as typeof body;
+    } catch {
+      body = undefined;
+    }
+    const headers = new Headers(response.headers);
+    const metered = body?.reddi?.metered;
+    if (response.status === 200 && metered && typeof metered.settleSignature === "string" && typeof metered.charged === "string" && typeof metered.currency === "string") {
+      const { settleSignature, charged, currency } = metered;
+      const decimals = directPaymentCurrency(currency)?.decimals;
+      const chargedBaseUnits = decimals === undefined ? undefined : decimalToBaseUnits(charged, decimals);
+      headers.set(PAYMENT_RESPONSE_HEADER, encodePaymentResponse({
+        success: true,
+        transaction: settleSignature,
+        network: signingCaip2,
+        payer,
+        // What the call cost, in base units: the lock held more and the escrow returned the rest.
+        ...(chargedBaseUnits !== undefined ? { amount: chargedBaseUnits.toString() } : {}),
+        extra: { settlement: "metered-escrow", charged, refund: metered.refund, fee: metered.fee, currency },
+      }));
+    } else if (response.status !== 200) {
+      const code = typeof body?.error?.code === "string" ? body.error.code : "payment_failed";
+      // Only when nothing was charged for certain. A settle that may still land is not reported as failed.
+      if (body?.charged === false) {
+        headers.set(PAYMENT_RESPONSE_HEADER, encodePaymentResponse({ success: false, errorReason: code, transaction: typeof body.refundSignature === "string" ? body.refundSignature : "", network: signingCaip2, payer }));
+      }
+      if (response.status === 402 && x402.required && !headers.has(PAYMENT_REQUIRED_HEADER)) {
+        headers.set(PAYMENT_REQUIRED_HEADER, x402.required(code));
+        headers.set("cache-control", "no-store");
+      }
+    }
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  }
+
+  async function lockOrBudgetChat(request: Request, x402: X402V2Slot): Promise<Response> {
     if (config.paused) {
       return refuse(503, "currency_paused", `This provider is not taking new payments in ${terms.price.currency} for now. Nothing was accepted; a lock you already made can be refunded once its refund window opens.`, { charged: false });
     }
@@ -1297,12 +1388,22 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     // Made only for a call a lock can pay: a SOL provider never gets here without a Budget.
     let lockOffer: ReturnType<typeof meteredOffer> | undefined;
     const offer = () => (lockOffer ??= withSearchInput(meteredOffer(terms, upstreamMessages, requestedMax, config.network), upstreamMessages, requestedMax));
+    // The same offer as an x402 version 2 `PAYMENT-REQUIRED`. It names the hash of this request, which a version 2 buyer signs.
+    x402.required = (error?: string) => encodePaymentRequired({
+      resource: { url: `${config.publicUrl}/v1/chat/completions`, description: config.name, mimeType: "application/json" },
+      accepts: [rapEscrowRequirements({ offer: offer(), network: signingCaip2, requestHash: sha256Hex(requestText), lockMemoDelegation: readTransaction !== undefined })],
+      ...(error ? { error } : {}),
+    });
+    const offerHeaders = (error?: string) => ({ "x402-request": JSON.stringify(offer()), [PAYMENT_REQUIRED_HEADER]: x402.required!(error), "cache-control": "no-store" });
+    if (header === undefined && !budgetCall && x402.refusal) {
+      return refuse(402, x402.refusal.code, x402.refusal.message, { metered: offer(), charged: false }, offerHeaders(x402.refusal.code));
+    }
     if (header === undefined && !budgetCall) {
       // A busy provider says so before the buyer locks anything.
       const free = await capacity.check(nowMs());
       if (!free.ok) return busy(free, `Nothing was asked of you; try again in ${free.retryAfterSeconds} seconds.`);
       const budgetOffer = budgetDesk ? { budget: budgetDesk.offer(lockMinimum(upstreamMessages, requestedMax)) } : {};
-      return refuse(402, "payment_required", "Lock at least the minimum in a metered escrow payable to this provider, then repeat the request with the lock in x402-payment.", { metered: offer(), ...budgetOffer }, { "x402-request": JSON.stringify(offer()) });
+      return refuse(402, "payment_required", "Lock at least the minimum in a metered escrow payable to this provider, then repeat the request with the lock in x402-payment.", { metered: offer(), ...budgetOffer }, offerHeaders());
     }
     if (header !== undefined && budgetCall) return refuse(400, "invalid_request", "Pay a call with a lock or a budget, not both.", { charged: false });
     if (header !== undefined && "error" in header) return refuse(402, "invalid_receipt", header.error, { metered: offer() });

@@ -51,6 +51,31 @@ const { settlement, instructions } = meteredSettlement(terms, lock, usageFrom(up
 
 `verifyMeteredLock` also checks that the payout can land (the provider's, the treasury's and the buyer's token accounts), and `confirmMeteredSettlement` reads what a confirmed settle moved, for the receipt. It reads no key and sends no transaction. `packages/provider-kit` wraps it in a runnable server. Token currencies only (USDC, AUDD, PYUSD, USDG).
 
+## x402 version 2: pay a RAP provider from the standard x402 client
+
+`@redditech/x402-solana/x402-v2` carries RAP's metered escrow over the standard x402 version 2 handshake (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`, CAIP-2 network ids). A provider on the provider kit offers it in `accepts[]` as the scheme `rap-escrow`. It is not `exact` or `upto`: on Solana those names mean a direct transfer and a payment channel, and neither goes through RAP's escrow.
+
+```ts
+import { x402Client } from "@x402/core/client";
+import { wrapFetchWithPayment } from "@x402/fetch";
+import { Connection, Keypair } from "@solana/web3.js";
+import { keypairSchemeSigner, rapEscrowScheme } from "@redditech/x402-solana/x402-v2";
+
+const scheme = rapEscrowScheme({
+  connection: new Connection(rpcUrl, "confirmed"),
+  signer: keypairSchemeSigner(keypair),
+  maxLockBaseUnits: 500_000n, // the most one call may lock: 0.5 USDC
+});
+const pay = wrapFetchWithPayment(fetch, new x402Client().register("solana:*", scheme));
+const response = await pay(`${provider}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body });
+```
+
+On a 402 the scheme checks the offer before it signs anything: the network is the one its connection is on, the escrow program is the one it has pinned (an offer cannot name another), the token is one the escrow program takes (or one you added with `extraMints`, never on mainnet), and the amount is within `maxLockBaseUnits`. Then it locks the offered maximum in a metered escrow payable to the provider and sends the lock with the payer's signature. The provider settles what the call cost; the escrow returns the rest. `scheme.locks()` lists the locks it made: one the provider never used can be refunded by the payer once its refund window opens.
+
+One thing differs from RAP's own client. The standard client shows a scheme the offer and never the request body, so the provider names the SHA-256 of the body it received (`extra.requestHash`) and the buyer signs that. The provider still checks the signature against the body of the paid call, so a signed payment cannot be moved to another body. What the buyer gives up is hashing its own body: it relies on the provider it is about to pay to have named the hash of its request. A provider that named another hash could have the buyer pay, up to its limit, for a call that is not its own. Keep `maxLockBaseUnits` low, and use RAP's own client (`paidCallAuthHeaders`) where that matters.
+
+A wallet that cannot sign messages can pay only a provider whose offer says `lockMemoDelegation: true` (the kit's `lockBoundDelegations`); the delegation then rides in the lock transaction's memo.
+
 ## Pooled budgets
 
 `@redditech/x402-solana/budget` builds and reads the pooled budget instructions and accounts. `@redditech/x402-solana/budget-provider` is what a provider and an agent need around them. One budget is locked once, in one token, and several providers each reserve a slice of it. A provider takes part only when the budget's token is its own price currency (`budget_currency_not_accepted` otherwise); there is no swap.

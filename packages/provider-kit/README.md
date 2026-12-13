@@ -410,6 +410,12 @@ RAP_PROVIDER_PAUSED_CURRENCIES=PYUSD rap-provider start
 
 While your price currency is paused, paid calls are refused with `currency_paused` before any lock is read, no price is offered, and `/.well-known/reddi-agent.json` and `/healthz` report `"acceptingPayments": false`, which is what a listing should show. `rap-provider doctor` shows the pause. Remove the currency from the list and restart to resume. `docs/ESCROW-PAYOUT-SAFETY.md` says when to pause.
 
+## Buyers on the standard x402 client
+
+Your 402 also carries the standard x402 version 2 header `PAYMENT-REQUIRED`. It offers the same metered escrow lock under the scheme name `rap-escrow`, on the CAIP-2 network id, with the token, your wallet, the maximum to lock and the hash of the request. A buyer whose agent uses the standard x402 client (`@x402/fetch`) adds RAP's scheme from `@redditech/x402-solana/x402-v2` and pays with `PAYMENT-SIGNATURE`; your answer then also carries `PAYMENT-RESPONSE` with the settle transaction, the payer and what was charged. Nothing else changes: the lock is checked, settled and receipted the same way, and a lock is accepted once whichever header names it. There is nothing to configure. Budgets, sessions, and providers paid from Budgets only keep their own headers.
+
+A standard client with no RAP scheme still cannot pay you: `rap-escrow` is the only scheme offered. Direct `exact` payments and MPP are separate work.
+
 ## Sessions: several calls, one settle
 
 An agent that makes many small calls to you can lock one escrow and use it for all of them, so it pays one lock and you send one settle. The buyer sends the same `x402-payment` header on every call, plus `x402-session-sequence: 1`, `2`, `3` and so on.

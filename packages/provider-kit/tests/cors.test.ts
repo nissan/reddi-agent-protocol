@@ -33,7 +33,7 @@ test("a listed origin may send the payment headers and read the price, the answe
   assert.equal(pre.status, 204);
   assert.equal(pre.headers.get("access-control-allow-origin"), PAGE);
   assert.match(pre.headers.get("access-control-allow-methods") ?? "", /POST/);
-  for (const name of ["content-type", "x402-payment", "x402-budget", "x402-budget-signature", "x402-budget-reserve"]) assert.match(pre.headers.get("access-control-allow-headers") ?? "", new RegExp(`(^|, )${name}(,|$)`));
+  for (const name of ["content-type", "payment-signature", "x402-payment", "x402-budget", "x402-budget-signature", "x402-budget-reserve"]) assert.match(pre.headers.get("access-control-allow-headers") ?? "", new RegExp(`(^|, )${name}(,|$)`));
   assert.equal(pre.headers.get("vary"), "Origin");
 
   const unpaid = await handler(chat({ origin: PAGE }));
@@ -41,6 +41,8 @@ test("a listed origin may send the payment headers and read the price, the answe
   assert.equal(unpaid.headers.get("access-control-allow-origin"), PAGE);
   assert.match(unpaid.headers.get("access-control-expose-headers") ?? "", /x-reddi-provider-receipt/);
   assert.match(unpaid.headers.get("access-control-expose-headers") ?? "", /x402-request/);
+  // x402 version 2: a browser client reads the offer and the settlement from these two.
+  for (const name of ["payment-required", "payment-response"]) assert.match(unpaid.headers.get("access-control-expose-headers") ?? "", new RegExp(`(^|, )${name}(,|$)`));
   assert.equal(((await unpaid.json()) as { error: { code: string } }).error.code, "payment_required", "the 402 body is unchanged");
   assert.equal(unpaid.headers.get("x402-request") !== null, true, "its own headers are kept");
 

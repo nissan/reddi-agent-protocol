@@ -18,10 +18,13 @@ Latest record: [RESULTS.md](RESULTS.md).
 | `x402-fetch-v1-exact` | `@x402/fetch` + `@x402/svm` | x402 version 1, `exact` |
 | `pay-kit-x402` | `@solana/pay-kit` client | x402 |
 | `pay-kit-mpp` | `@solana/pay-kit` client | MPP `charge` |
+| `x402-fetch-rap-escrow` | `@x402/fetch` + RAP's escrow scheme (`@redditech/x402-solana/x402-v2`) | x402 version 2, `rap-escrow` (#1428) |
 | `pay-cli` | the `pay` CLI | by hand, on a Mac with Touch ID |
 
-Each client is set up the way its own documentation shows, with nothing from RAP registered. Client
-versions are pinned exactly in `package.json`; the record names the versions that ran.
+Each client is set up the way its own documentation shows. Every row but `x402-fetch-rap-escrow` has
+nothing from RAP registered; that row is the unmodified standard x402 client with RAP's escrow scheme
+plugged in, the way any scheme is. Client versions are pinned exactly in `package.json`; the record
+names the versions that ran.
 
 ## Offline run (CI)
 
@@ -39,7 +42,9 @@ npm run record    # rewrites results.json and RESULTS.md after a real change
 The offline run serves the kit's own handler and mock model over local HTTP on top of the kit's test
 chain. It needs no network, no RPC endpoint and no key that holds anything. Every request a client
 makes through `fetch` is recorded, and any request that is not to the provider under test is refused.
-The run fails if the provider tried to send a transaction.
+For the RAP escrow row the buyer is a new keypair that holds nothing, and its "lock" only writes an
+escrow account into that in-process test chain. The run fails unless the provider settled exactly once
+for each paid row and never for any other.
 
 A control test runs the same clients against a standard x402 version 2 and MPP server (the Solana
 pay kit, as its README sets it up). There the clients read the offer and start to build a payment,
@@ -57,6 +62,11 @@ npm run devnet -- --url https://<a devnet RAP provider> --rpc <devnet RPC url> -
   says `solana-devnet`; it also refuses an RPC url that names mainnet.
 - `--keypair` is a Solana CLI keypair file for a devnet test wallet. Without it the payer is a new,
   empty wallet, which is enough to see whether a client understands the provider's offer.
+- With `--keypair`, the `x402-fetch-rap-escrow` row makes a real devnet payment from that wallet: it
+  locks at most `--max-lock` base units (default 100000, 0.1 devnet USDC) for its one call, the
+  provider settles the cost and the escrow returns the rest. The wallet needs a little devnet SOL and
+  devnet USDC. The other rows cannot spend from it against a RAP provider: they are offered no scheme
+  they know.
 - `--only x402-fetch-exact,pay-kit-mpp` runs some rows.
 - Nothing is written: the table is printed, to be pasted on the issue it is evidence for.
 

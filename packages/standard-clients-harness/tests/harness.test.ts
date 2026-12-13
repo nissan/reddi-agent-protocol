@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { CLIENT_ROWS, installedVersions, newPayer, type ClientRow } from "../src/clients.js";
+import { CLIENT_ROWS, installedVersions, newPayer, RAP_SCHEME_ROW, type ClientRow } from "../src/clients.js";
 import { startControlServer } from "../src/control.js";
 import { startLocalProvider } from "../src/provider.js";
 import { comparable, renderMarkdown, type Results } from "../src/results.js";
@@ -13,15 +13,20 @@ import { runAll, runRow, type RunTarget } from "../src/run.js";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const committed = JSON.parse(readFileSync(join(packageRoot, "results.json"), "utf8")) as Results;
-const target = async (origin: string): Promise<RunTarget> => ({ origin, offline: true, context: { signer: await newPayer(), rpcUrl: "http://127.0.0.1:9", cluster: "devnet" } });
+const target = async (origin: string, rap?: RunTarget["context"]["rap"]): Promise<RunTarget> => ({ origin, offline: true, context: { signer: await newPayer(), rpcUrl: "http://127.0.0.1:9", cluster: "devnet", ...(rap ? { rap } : {}) } });
 
 // RAP-STDPAY-BASE-S1 and S2: the offline run, from pinned clients, with no network and no keys.
-test("the offline run against a kit provider equals the committed record, and moves no funds", async () => {
+test("the offline run against a kit provider equals the committed record, and the provider settles only a paid call", async () => {
   const provider = await startLocalProvider();
   try {
-    const rows = await runAll(await target(provider.origin));
+    const { connection, signer } = provider.buyer();
+    const rows = await runAll(await target(provider.origin, { connection, signer, maxLockBaseUnits: 1_000_000n }));
     assert.deepEqual(comparable({ versions: installedVersions(), rows }), comparable(committed), "results.json is out of date: run `npm run record` and commit it");
-    assert.equal(provider.sentTransactions(), 0, "the provider sent nothing to a chain");
+    // The chain is the kit's in-process test chain: nothing real can move. On it, the provider settles once for each paid row and never otherwise.
+    const paid = rows.filter((row) => row.outcome === "paid").length;
+    assert.deepEqual(provider.transactions(), { signed: paid, sent: paid }, "one settle for each paid row, none for the rest");
+    // Clients with nothing from RAP registered still cannot pay: they are offered RAP's scheme only.
+    for (const row of rows) assert.equal(row.outcome === "paid", row.id === RAP_SCHEME_ROW, `${row.id}: ${row.outcome} (${row.clientSaid})`);
     for (const row of rows) {
       // No funds can move unless the client completed a payment it understood.
       if (row.outcome !== "paid") assert.deepEqual(row.exchanges.flatMap((exchange) => exchange.sent), [], `${row.id} sent no payment`);

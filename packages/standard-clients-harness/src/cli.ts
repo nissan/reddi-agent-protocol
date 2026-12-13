@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 /**
  * npm run record            run offline against a local kit provider and write results.json + RESULTS.md
- * npm run devnet -- --url <provider> --rpc <rpc url> [--keypair <file>] [--only <row,row>]
- *                           run against a real devnet provider and print the table (nothing is written)
+ * npm run devnet -- --url <provider> --rpc <rpc url> [--keypair <file>] [--max-lock <base units>] [--only <row,row>]
+ *                           run against a real devnet provider and print the table (nothing is written).
+ *                           With --keypair, the RAP escrow row locks at most --max-lock (default 100000,
+ *                           0.1 USDC) of that wallet's devnet tokens for its one call.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createKeyPairSignerFromBytes } from "@solana/kit";
+import { Connection, Keypair } from "@solana/web3.js";
+import { keypairSchemeSigner } from "@redditech/x402-solana";
 import { installedVersions, MANUAL_ROWS, newPayer } from "./clients.js";
 import { startLocalProvider } from "./provider.js";
 import { renderMarkdown, type Results } from "./results.js";
@@ -37,15 +41,22 @@ if (url) {
   const rpcUrl = flag("--rpc") ?? "https://api.devnet.solana.com";
   const keypair = flag("--keypair");
   // Without a keypair the payer is a new, empty wallet: enough to see whether a client understands the offer.
-  const signer = keypair ? await createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(keypair, "utf8")) as number[])) : await newPayer();
-  const rows = await runAll({ origin, basePath, offline: false, context: { signer, rpcUrl, cluster: "devnet" } }, only);
+  const secret = keypair ? Uint8Array.from(JSON.parse(readFileSync(keypair, "utf8")) as number[]) : undefined;
+  const signer = secret ? await createKeyPairSignerFromBytes(secret) : await newPayer();
+  // RAP's escrow scheme pays with the same wallet, or with a new empty one that can lock nothing.
+  const rap = { connection: new Connection(rpcUrl, "confirmed"), signer: keypairSchemeSigner(secret ? Keypair.fromSecretKey(secret) : Keypair.generate()), maxLockBaseUnits: BigInt(flag("--max-lock") ?? "100000") };
+  const rows = await runAll({ origin, basePath, offline: false, context: { signer, rpcUrl, cluster: "devnet", rap } }, only);
   const results: Results = { recordedOn: today, provider: `${origin}${basePath}`, mode: "devnet", versions: installedVersions(), rows, manual };
   process.stdout.write(renderMarkdown(results));
 } else {
   const provider = await startLocalProvider();
   try {
-    const rows = await runAll({ origin: provider.origin, offline: true, context: { signer: await newPayer(), rpcUrl: "http://127.0.0.1:9", cluster: "devnet" } }, only);
-    if (provider.sentTransactions() !== 0) throw new Error("The provider tried to send a transaction during an offline run.");
+    const { connection, signer: rapSigner } = provider.buyer();
+    const rows = await runAll({ origin: provider.origin, offline: true, context: { signer: await newPayer(), rpcUrl: "http://127.0.0.1:9", cluster: "devnet", rap: { connection, signer: rapSigner, maxLockBaseUnits: 1_000_000n } } }, only);
+    // The provider's chain here is the kit's in-process test chain. It settles once for a paid row and never otherwise.
+    const paid = rows.filter((row) => row.outcome === "paid").length;
+    const { signed, sent } = provider.transactions();
+    if (signed !== paid || sent !== paid) throw new Error("The provider sent a transaction for a call that was not paid, or none for one that was.");
     const results: Results = { recordedOn: today, provider: `@redditech/provider-kit ${kitVersion} (this repository)`, mode: "offline", versions: installedVersions(), rows, manual };
     if (args.includes("--write")) {
       // A hand-recorded manual row is kept across recordings.
