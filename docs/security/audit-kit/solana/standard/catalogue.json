@@ -1,0 +1,113 @@
+{
+  "version": "1.0.0",
+  "requirements": [
+    {
+      "id": "SOL-001",
+      "name": "Parent binding",
+      "applies": "Child records",
+      "property": "Each record belongs to the intended parent and lifecycle."
+    },
+    {
+      "id": "SOL-002",
+      "name": "PDA authority",
+      "applies": "User-derived addresses",
+      "property": "Seeds match the authorised identity and intended role."
+    },
+    {
+      "id": "SOL-003",
+      "name": "Account ownership",
+      "applies": "External account inputs",
+      "property": "Account owners match the expected programs."
+    },
+    {
+      "id": "SOL-004",
+      "name": "Initialised state",
+      "applies": "Typed account data",
+      "property": "Only initialised records of the correct type are accepted."
+    },
+    {
+      "id": "SOL-005",
+      "name": "Initialisation authority",
+      "applies": "One-time configuration",
+      "property": "Only the intended authority can initialise configuration."
+    },
+    {
+      "id": "SOL-006",
+      "name": "Crank authority",
+      "applies": "Automated settlement",
+      "property": "Execution preserves permitted recipients and amounts."
+    },
+    {
+      "id": "SOL-007",
+      "name": "Pause policy",
+      "applies": "Pausable operations",
+      "property": "Each operation follows its documented pause and recovery policy."
+    },
+    {
+      "id": "SOL-008",
+      "name": "Minimum amounts",
+      "applies": "Bounded deposits and withdrawals",
+      "property": "Minimums apply consistently according to the entry and exit policy."
+    },
+    {
+      "id": "SOL-009",
+      "name": "Net receipts",
+      "applies": "Token transfers",
+      "property": "Booked credit matches received value under the fee policy."
+    },
+    {
+      "id": "SOL-010",
+      "name": "Zero supply",
+      "applies": "Share rewards",
+      "property": "Zero supply has a defined reward allocation policy."
+    },
+    {
+      "id": "SOL-011",
+      "name": "Initial share price",
+      "applies": "Share issuance",
+      "property": "First issuance preserves the specified exchange rate."
+    },
+    {
+      "id": "SOL-012",
+      "name": "Unsolicited balances",
+      "applies": "Custody accounts",
+      "property": "Surplus balances preserve obligations and settlement availability."
+    },
+    {
+      "id": "SOL-013",
+      "name": "Destination lifecycle",
+      "applies": "Token settlement",
+      "property": "Unavailable destination accounts have a documented recovery outcome."
+    },
+    {
+      "id": "SOL-014",
+      "name": "Minimum output",
+      "applies": "Swaps",
+      "property": "Output respects the authorised slippage bound."
+    },
+    {
+      "id": "SOL-015",
+      "name": "Price freshness",
+      "applies": "Oracle pricing",
+      "property": "Prices meet freshness and ordering requirements."
+    },
+    {
+      "id": "SOL-016",
+      "name": "Narrowing conversions",
+      "applies": "Integer conversions",
+      "property": "Every narrowed amount remains representable without loss."
+    },
+    {
+      "id": "SOL-017",
+      "name": "Rounding direction",
+      "applies": "Integer allocation",
+      "property": "Each allocation follows the documented rounding policy."
+    },
+    {
+      "id": "SOL-018",
+      "name": "Token-2022 fees",
+      "applies": "Extended token support",
+      "property": "Transfer and withheld fees reconcile across the lifecycle."
+    }
+  ]
+}
