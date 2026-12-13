@@ -4,7 +4,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { address, createNoopSigner, getBase58Decoder } from "@solana/kit";
 import { Keypair, PublicKey, type TransactionInstruction } from "@solana/web3.js";
-import { channelTreasuryOwner, distributeInstruction, PAYMENT_CHANNELS_PROGRAM, readChannelAccount, settleAndSealInstructions, voucherMessage, voucherSigner } from "../src/upto-channel.js";
+import { channelTreasuryOwner, distributeInstruction, PAYMENT_CHANNELS_PROGRAM, readChannelAccount, reclaimInstruction, settleAndSealInstructions, voucherMessage, voucherSigner } from "../src/upto-channel.js";
 
 /**
  * The reference builders, from the pinned `@x402/svm`. They are not part of
@@ -42,16 +42,17 @@ test("the voucher message is the reference's, and a derived voucher key signs wh
   const theirs = reference.encodeVoucherMessageBytes!({ channelId: channel.toBase58(), cumulativeAmount: 4_000n, expiresAt: 1_800_000_000n } as never) as Uint8Array;
   assert.equal(mine.toString("hex"), Buffer.from(theirs).toString("hex"));
 
-  const signer = voucherSigner(wallet.secretKey);
-  assert.equal(signer.publicKey.equals(voucherSigner(wallet.secretKey).publicKey), true, "the same wallet gives the same voucher key");
+  const signer = voucherSigner(wallet.secretKey, "request-a");
+  assert.equal(signer.publicKey.equals(voucherSigner(wallet.secretKey, "request-a").publicKey), true, "the same wallet and request give the same voucher key");
   assert.equal(signer.publicKey.equals(wallet.publicKey), false);
-  assert.equal(signer.publicKey.equals(voucherSigner(Keypair.generate().secretKey).publicKey), false);
+  assert.equal(signer.publicKey.equals(voucherSigner(wallet.secretKey, "request-b").publicKey), false, "another request, another key");
+  assert.equal(signer.publicKey.equals(voucherSigner(Keypair.generate().secretKey, "request-a").publicKey), false);
   const ok = await (reference.verifyVoucherSignature as unknown as (a: unknown) => Promise<boolean>)({ message: theirs, signatureBase58: getBase58Decoder().decode(signer.sign(mine)), signerBase58: signer.publicKey.toBase58() });
   assert.equal(ok, true);
 });
 
 test("settle_and_seal, with and without a voucher, is the reference's bytes and accounts", () => {
-  const signer = voucherSigner(wallet.secretKey);
+  const signer = voucherSigner(wallet.secretKey, "request-a");
   const signature = signer.sign(voucherMessage(channel, 4_000n, 1_800_000_000n));
   const theirs = (signatureBase58: string | undefined) => (reference.buildSettleAndSealInstructions as unknown as (a: unknown) => KitInstruction[])({
     channelId: channel.toBase58(),
@@ -80,6 +81,11 @@ test("distribute is the reference's bytes and accounts, on devnet and mainnet", 
   assert.throws(() => distributeInstruction({ channel, payer: buyer, payee: wallet.publicKey, rentPayer: wallet.publicKey, mint: USDC, tokenProgram: TOKEN_PROGRAM, treasuryOwner: channelTreasuryOwner("solana-devnet"), recipients: [{ recipient: wallet.publicKey, bps: 10_001 }] }));
 });
 
+test("reclaim is the reference's bytes and accounts", () => {
+  const theirs = (reference.buildReclaimInstruction as unknown as (a: unknown) => KitInstruction)({ channelId: channel.toBase58(), rentPayer: wallet.publicKey.toBase58() });
+  assert.deepEqual(shape(reclaimInstruction(channel, wallet.publicKey)), shapeKit(theirs));
+});
+
 test("a channel account reads the way the reference decodes it", () => {
   const bytes = Buffer.alloc(256);
   bytes[0] = 1; bytes[1] = 1; bytes[2] = 254; bytes[3] = 0;
@@ -87,7 +93,7 @@ test("a channel account reads the way the reference decodes it", () => {
   bytes.writeBigUInt64LE(10_000n, 12);
   bytes.writeBigUInt64LE(4_000n, 20);
   bytes.writeUInt32LE(900, 52);
-  const keys = [buyer, wallet.publicKey, voucherSigner(wallet.secretKey).publicKey, USDC, wallet.publicKey];
+  const keys = [buyer, wallet.publicKey, voucherSigner(wallet.secretKey, "request-a").publicKey, USDC, wallet.publicKey];
   keys.forEach((k, i) => k.toBuffer().copy(bytes, 88 + 32 * i));
   bytes.writeBigUInt64LE(123_456n, 248);
   const theirs = (referenceAccounts.getChannelDecoder as unknown as () => { decode(b: Uint8Array): Record<string, unknown> })().decode(bytes);

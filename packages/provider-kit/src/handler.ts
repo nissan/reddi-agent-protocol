@@ -32,6 +32,7 @@
  * and that settle has a closing receipt of its own.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { UPTO_OFFER_BUCKETS_BACK, UPTO_RAIL, UPTO_SCHEME, UPTO_WITHDRAW_DELAY_SECONDS, MemoryUptoJournal, UptoBook, readUptoPayment, uptoBucket, uptoRequirements, type UptoChannelRecord, type UptoDesk, type UptoJournal, type UptoTerms } from "./upto.js";
 import { MPP_CHARGE_RAIL, isMppAuthorization, readMppCredential, type MppChargeDesk, type MppChargeQuote } from "./mpp-charge.js";
 import { EXACT_SCHEME, ExactFailureBrake, ExactMemos, MemoryExactJournal, exactRefundInstruction, exactRequirements, peekPaymentScheme, readExactPayment, type ExactJournal, type ExactPaymentRecord, type ExactSettled, type ExactSettler, type ExactTerms } from "./exact.js";
 import { hashReddiReceiptV2, signReddiReceiptV2, type ReddiReceiptV2, type ReddiReceiptV2Session } from "@redditech/agent-protocol/receipt-v2";
@@ -237,6 +238,14 @@ export interface ProviderDeps {
    * provider offers and takes none, whatever its config says.
    */
   mppCharge?: MppChargeDesk;
+  /**
+   * Takes standard x402 `upto` payments (`payments.upto`): checks and sends
+   * the buyer's channel open, and signs vouchers. Without it the provider
+   * offers and takes none, whatever its config says.
+   */
+  upto?: UptoDesk;
+  /** Where `upto` channels are recorded from before their open is sent until their rent is back. In memory when not given. */
+  uptoJournal?: UptoJournal;
   /** Ed25519 signature by the provider wallet, for receipts. */
   signMessage: (message: Uint8Array) => Uint8Array | Promise<Uint8Array>;
   now?: () => Date;
@@ -253,6 +262,8 @@ interface X402V2Slot {
   exact?: string;
   /** The `Authorization: Payment` of an MPP charge payment, for the MPP path to read. */
   mpp?: string;
+  /** The `PAYMENT-SIGNATURE` of a standard `upto` payment, for the upto path to read. */
+  upto?: string;
 }
 
 /** Headers that carry a payment or its signatures in RAP's own form. None may ride with `PAYMENT-SIGNATURE`. */
@@ -322,11 +333,12 @@ export function providerMetadata(config: ProviderConfig): Record<string, unknown
       ...(config.outputUnit ? { outputUnit: config.outputUnit } : {}),
     },
     // Standard payments this provider switched on beside RAP escrow, and what they do not carry. Absent: none.
-    ...((config.exact.enabled || config.mppCharge.enabled) && !sol && !config.decision && !config.media
+    ...((config.exact.enabled || config.mppCharge.enabled || config.upto.enabled) && !sol && !config.decision && !config.media
       ? {
           payments: {
             ...(config.exact.enabled ? { exact: { scheme: "exact", rail: "x402-exact", refundOfUnusedTokens: false, judge: false, rating: false } } : {}),
             ...(config.mppCharge.enabled ? { mppCharge: { method: "solana", intent: "charge", rail: MPP_CHARGE_RAIL, refundOfUnusedTokens: false, judge: false, rating: false } } : {}),
+            ...(config.upto.enabled ? { upto: { scheme: UPTO_SCHEME, rail: UPTO_RAIL, refundOfUnusedTokens: true, judge: false, rating: false } } : {}),
           },
         }
       : {}),
@@ -356,6 +368,8 @@ export type ProviderHandler = ((request: Request) => Promise<Response>) & {
   refundUnservedExact(): Promise<{ memo: string; status: "refunded" | "owed" }[]>;
   /** Looks again at `exact` and MPP charge payments that were sent and not seen to land: one that landed is sent back, since its call never ran. */
   reconcileExact(): Promise<{ memo: string; status: "refunded" | "owed" | "void" | "pending" }[]>;
+  /** Moves every `upto` channel no request is working on towards closed: deposits of unfinished calls go back, claims not seen to land are looked up, and rent is taken back. */
+  sweepUpto(): Promise<{ channel: string; status: string }[]>;
 };
 
 export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps): ProviderHandler {
@@ -750,6 +764,53 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     if (!mt || !mppDesk) return undefined;
     return mppDesk.challenge(mppQuote(mt, mppMemos.issue(bodyHash, mt, nowMs()))).catch((): undefined => undefined);
   };
+  // Standard x402 `upto` payments (#1479): a channel for the most the call can cost, claimed for what it used.
+  const uptoDesk = config.upto.enabled && !budgetOnly && !config.media ? deps.upto : undefined;
+  const uptoBrake = new ExactFailureBrake(config.upto.maxFailedSettlesPerHour);
+  const uptoBook = uptoDesk
+    ? new UptoBook({
+        chain: deps.chain,
+        desk: uptoDesk,
+        journal: deps.uptoJournal ?? new MemoryUptoJournal(),
+        wallet: terms.payee,
+        mint: terms.mint,
+        tokenProgram: terms.tokenProgram,
+        decimals: directPaymentCurrency(terms.price.currency)!.decimals,
+        treasury: ESCROW_PROTOCOL_TREASURY,
+        network: config.network,
+        now: nowMs,
+        log,
+      })
+    : undefined;
+  void uptoBook?.start();
+  /** A channel must outlive its call: the open, the model's longest answer, and the claim. */
+  const uptoLifetimeSeconds = Math.ceil(config.upstream.timeoutMs / 1000) + 180;
+  /** The most one request can cost on the `upto` rail, and who holds the channel's seats. Undefined when the rail is off, paused, braked, or holding its limit of channels. */
+  const uptoTerms = (messages: readonly UpstreamMessage[], requestedMax?: number): UptoTerms | undefined => {
+    if (!uptoDesk || !uptoBook || config.paused || uptoBrake.tripped(nowMs())) return undefined;
+    const held = uptoBook.held();
+    // Every channel not yet reclaimed holds this wallet's SOL as rent. At the limit, no new one is offered.
+    if (held === undefined || held >= config.upto.maxOpenChannels) return undefined;
+    const ceiling = lockMinimum(messages, requestedMax);
+    if (ceiling <= 0n) return undefined;
+    const desk = uptoDesk.terms();
+    return {
+      caip2: signingCaip2,
+      mint: terms.mint.toBase58(),
+      tokenProgram: terms.tokenProgram.toBase58(),
+      payTo: terms.payee.toBase58(),
+      ceiling,
+      feePayer: desk.feePayer,
+      ...(desk.transactionVersions ? { transactionVersions: desk.transactionVersions } : {}),
+      lifetimeSeconds: uptoLifetimeSeconds,
+    };
+  };
+  /** The offer names a voucher key made for this request, so a channel opened for it fits no other request. */
+  const uptoOffer = (bodyHash: string, messages: readonly UpstreamMessage[], requestedMax?: number) => {
+    const ut = uptoTerms(messages, requestedMax);
+    return ut && uptoDesk ? [uptoRequirements(ut, uptoDesk.voucherKey(bodyHash, uptoBucket(nowMs())).address)] : [];
+  };
+  const sweepUpto = async (): Promise<{ channel: string; status: string }[]> => (uptoBook ? uptoBook.sweep() : []);
   const exactOffer = (bodyHash: string, messages: readonly UpstreamMessage[], requestedMax?: number) => {
     const xt = exactTerms(messages, requestedMax);
     return xt ? [exactRequirements(xt, exactMemos.issue(bodyHash, xt, nowMs()))] : [];
@@ -1467,6 +1528,11 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       x402.exact = value;
       return lockOrBudgetChat(new Request(request, { headers }), x402);
     }
+    // A standard `upto` payment opens a payment channel: its own path too.
+    if (peekPaymentScheme(value) === UPTO_SCHEME) {
+      x402.upto = value;
+      return lockOrBudgetChat(new Request(request, { headers }), x402);
+    }
     // A SOL provider has no mint: no payment matches, and the path below says it is paid from Budgets only.
     const read = readRapEscrowPayment(value, { network: signingCaip2, asset: isSolTerms(terms) ? "" : terms.mint.toBase58(), payTo: terms.payee.toBase58() });
     if (!read.ok) {
@@ -1569,6 +1635,8 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
         rapEscrowRequirements({ offer: offer(), network: signingCaip2, requestHash: sha256Hex(requestText), lockMemoDelegation: readTransaction !== undefined }),
         // After RAP escrow, and only from a provider that switched it on: the standard `exact` scheme, for this request at a fixed price.
         ...exactOffer(sha256Hex(requestText), upstreamMessages, requestedMax),
+        // Then the standard `upto` scheme, when switched on: a ceiling for this request, charged for what the answer uses.
+        ...uptoOffer(sha256Hex(requestText), upstreamMessages, requestedMax),
       ],
       ...(error ? { error } : {}),
     });
@@ -1580,6 +1648,10 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     if (x402.exact !== undefined) {
       if (header !== undefined || budgetCall) return refuse(400, "invalid_request", "Pay a call one way. Nothing was accepted.", { charged: false });
       return exactPaidCall({ value: x402.exact, requestText, upstreamMessages, temperature, requestedMax, offerHeaders });
+    }
+    if (x402.upto !== undefined) {
+      if (header !== undefined || budgetCall) return refuse(400, "invalid_request", "Pay a call one way. Nothing was accepted.", { charged: false });
+      return uptoPaidCall({ value: x402.upto, requestText, upstreamMessages, temperature, requestedMax, offerHeaders });
     }
     if (header === undefined && !budgetCall && x402.refusal) {
       return refuse(402, x402.refusal.code, x402.refusal.message, { metered: offer(), charged: false }, offerHeaders(x402.refusal.code, await mppOffer(sha256Hex(requestText), upstreamMessages, requestedMax)));
@@ -1846,6 +1918,173 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
       paidHeaders: () => receiptHeaders,
       refundedHeaders: () => ({}),
     });
+  }
+
+  /**
+   * A call paid with the standard x402 `upto` scheme (#1479). The buyer's
+   * payment opens a payment channel holding the most this request can cost.
+   * The order is check, open, run the model, claim: the open is held to the
+   * ceiling this provider works out for this request and to the voucher key it
+   * made for this request, sent with the provider as fee payer and confirmed
+   * before the model is asked anything. After the answer the provider claims
+   * what the call used, with RAP's fee in the same transaction, and the rest
+   * of the deposit goes back to the buyer. If the model fails the channel is
+   * closed at zero and the whole deposit goes back.
+   */
+  async function uptoPaidCall(call: DirectCall): Promise<Response> {
+    const bodyHash = sha256Hex(call.requestText);
+    const again = (status: number, code: string, message: string, extra: Record<string, unknown> = {}) => refuse(status, code, `${message} Nothing was accepted or charged.`, { charged: false, ...extra }, call.offerHeaders(code));
+    const ut = uptoTerms(call.upstreamMessages, call.requestedMax);
+    if (!ut || !uptoDesk || !uptoBook) return again(402, "unsupported_scheme", "This provider does not take standard upto payments now.");
+    const read = readUptoPayment(call.value, X402_V2_MAX_HEADER_CHARS);
+    if (!read) return again(402, "payment_malformed", "PAYMENT-SIGNATURE must be base64 of an x402 version 2 upto payment carrying a channel open, with no voucher and no step named.");
+    const { payment, view } = read;
+    const accepted = payment.accepted;
+    if (accepted.network !== ut.caip2) return again(402, "network_mismatch", `This provider is paid on ${ut.caip2}.`);
+    if (accepted.asset !== ut.mint) return again(402, "asset_mismatch", `This provider is paid in the token ${ut.mint}.`);
+    if (accepted.payTo !== ut.payTo) return again(402, "pay_to_mismatch", "The payment names another provider wallet.");
+    if (accepted.amount !== ut.ceiling.toString() || view.maxAmount !== ut.ceiling.toString()) return again(402, "amount_mismatch", `This request needs a ceiling of ${ut.ceiling.toString()} base units on this rail.`);
+    // Which offer the channel answers: its voucher key is one this provider makes only for this request.
+    const bucketNow = uptoBucket(nowMs());
+    let bucket: number | undefined;
+    for (let back = 0; back <= UPTO_OFFER_BUCKETS_BACK && bucket === undefined; back += 1) {
+      if (uptoDesk.voucherKey(bodyHash, bucketNow - back).address === view.authorizedSigner) bucket = bucketNow - back;
+    }
+    if (bucket === undefined) return again(402, "offer_unknown", "The payment's channel was not opened for an offer this provider made for this request in the last few minutes.");
+    // The channel must still be claimable after the model's longest answer.
+    if (view.expiresAt * 1000 - nowMs() < config.upstream.timeoutMs + 60_000) return again(402, "offer_expired", "The offer this payment answers is too old to serve the call inside the channel's lifetime.");
+    if ((await uptoBook.knows(view.channel)) || !uptoBook.take(view.channel)) return again(409, "channel_spent", "This channel already paid or is paying a call; one channel buys one call.");
+    try {
+      if (!clusterConfirmed) {
+        const cluster = await checkProviderCluster(() => deps.chain.readGenesisHash(), config.network, config.genesisHash);
+        if (!cluster.ok) {
+          log({ event: "cluster_check_failed", reason: cluster.reason });
+          return refuse(503, cluster.reason, cluster.reason === "wrong_cluster" ? "This provider's chain connection is misconfigured. Nothing was accepted." : cluster.message, { charged: false });
+        }
+        clusterConfirmed = true;
+      }
+      if (await protocolPaused()) return refusePaused();
+      // Busy: the open is not sent, so the buyer keeps its money.
+      const free = await capacity.check(nowMs());
+      if (!free.ok) return busy(free, `Nothing was charged and your payment was not sent; ask again in ${free.retryAfterSeconds} seconds.`);
+
+      // The terms the open is held to are this provider's own, with the voucher key it made for this request.
+      const requirements = uptoRequirements(ut, view.authorizedSigner);
+      const verdict = await uptoDesk.verify(payment, requirements);
+      if (!verdict.ok || verdict.payer !== view.payer) {
+        const reason = verdict.ok ? "payer_mismatch" : verdict.reason;
+        log({ event: "upto_refused", reason, ...(!verdict.ok && verdict.detail ? { detail: verdict.detail } : {}) });
+        return again(402, "payment_invalid", `The channel open was refused before it was sent: ${reason}.`, { reason });
+      }
+      const slot = await capacity.take(nowMs());
+      if (!slot.ok) return busy(slot, "Nothing was charged and your payment was not sent.");
+      // From here a model slot is held: `callModel` gives it back, and so does every return before it.
+      const opening: UptoChannelRecord = { channel: view.channel, payer: view.payer, mint: ut.mint, deposit: ut.ceiling.toString(), openSlot: view.openSlot, expiresAt: view.expiresAt, bodyHash, bucket, openTransaction: "", status: "opening", atMs: nowMs() };
+      // Written before the open is sent, so a stop from here on leaves a channel the next start closes.
+      await uptoBook.note(opening);
+      const opened = await uptoDesk.open(payment, requirements).catch((): ExactSettled => ({ ok: false, reason: "settle_failed", landed: "unknown", sent: true }));
+      if (!opened.ok) {
+        gate.leave();
+        log({ event: "upto_open_failed", reason: opened.reason, landed: opened.landed, sent: opened.sent, channel: view.channel, ...(opened.transaction ? { transaction: opened.transaction } : {}), alert: opened.landed === "unknown" });
+        // Each open that reached the network cost the provider its fee, or may have. Counted against the hourly limit.
+        if (opened.sent) uptoBrake.note(nowMs());
+        if (opened.landed === false) {
+          await uptoBook.note({ ...opening, status: "void", atMs: nowMs() });
+          return again(402, "payment_failed", `The channel could not be opened: ${opened.reason}.`, { reason: opened.reason });
+        }
+        // Sent and not seen to land. The record stays, and the sweep closes the channel at zero if it did land.
+        return refuse(502, "payment_unconfirmed", "The channel's open was sent but was not seen to land in time, so the call did not run. This provider keeps checking it: if it landed, the channel is closed and your whole deposit comes back.", { charged: "unknown", channel: view.channel, ...(opened.transaction ? { transaction: opened.transaction } : {}) }, { "retry-after": "30" });
+      }
+      const record: UptoChannelRecord = { ...opening, status: "open", openTransaction: opened.transaction, atMs: nowMs() };
+      await uptoBook.note(record);
+
+      const requestId = randomUUID();
+      const giveBack = async (status: number, code: string, message: string): Promise<Response> => {
+        const back = await uptoBook.claim(record, 0n, 0n);
+        if (back.ok) {
+          log({ event: "upto_returned", requestId, channel: record.channel, payer: record.payer, deposit: record.deposit, transaction: back.transaction });
+          return refuse(status, code, `${message} Nothing was charged: the channel was closed and your whole deposit was returned.`, { charged: false, openTransaction: opened.transaction, returnTransaction: back.transaction }, { [PAYMENT_RESPONSE_HEADER]: encodePaymentResponse({ success: false, errorReason: code, transaction: back.transaction, network: signingCaip2, payer: record.payer }) });
+        }
+        log({ event: "upto_return_pending", requestId, channel: record.channel, reason: back.reason, alert: true });
+        return refuse(status, code, `${message} Nothing was charged. The channel could not be closed just now: this provider keeps trying, and your whole deposit comes back when it closes. After ${UPTO_WITHDRAW_DELAY_SECONDS / 60} minutes you can also take it back yourself.`, { charged: false, openTransaction: opened.transaction, channel: record.channel });
+      };
+
+      const outputTokens = outputLimit(terms, call.requestedMax);
+      let upstream: Record<string, unknown>;
+      try {
+        upstream = await callModel({ model: config.upstream.model, messages: call.upstreamMessages, ...(call.temperature === undefined ? {} : { temperature: call.temperature }), max_tokens: outputTokens });
+      } catch (error) {
+        await noteUpstreamFailure(error);
+        if (error instanceof UpstreamRefusal) {
+          log({ event: "request_refused", requestId, code: error.code, rail: UPTO_RAIL });
+          return giveBack(error.status ?? 502, error.code, error.message);
+        }
+        log({ event: "upstream_failed", requestId, rail: UPTO_RAIL, detail: error instanceof Error ? error.message : "unknown" });
+        return giveBack(502, "model_unavailable", "The model did not answer.");
+      }
+
+      const usage = usageFrom(upstream, estimateInputTokens(call.upstreamMessages));
+      const cost = tokenCostBaseUnits(terms.price, usage);
+      // Never more than the buyer deposited, whatever the model reports.
+      const charged = cost > ut.ceiling ? ut.ceiling : cost;
+      const fee = protocolFeeBaseUnits(charged, protocolFeeBpsAt(nowMs()));
+      let claimed = await uptoBook.claim(record, charged, fee);
+      // Known not to have moved anything: once more, with a fresh transaction. A sealed channel refuses a second close, so this cannot pay twice.
+      if (!claimed.ok && claimed.landed === false) claimed = await uptoBook.claim(record, charged, fee);
+      const decimals = directPaymentCurrency(terms.price.currency)!.decimals;
+      const currency = terms.price.currency;
+      const amounts = { charged: baseUnitsToDecimal(charged, decimals), fee: baseUnitsToDecimal(fee, decimals), provider: baseUnitsToDecimal(charged - fee, decimals), refund: baseUnitsToDecimal(ut.ceiling - charged, decimals) };
+      const reddi = {
+        requestId,
+        provider: config.wallet,
+        model: config.model,
+        // A standard payment, not RAP escrow. `settled: false`: the answer is yours and the claim is still being sent; until it lands nothing has left the channel.
+        payment: { rail: UPTO_RAIL, settlement: "direct", settled: claimed.ok, currency, ceiling: baseUnitsToDecimal(ut.ceiling, decimals), ...amounts, ...(claimed.ok ? { transaction: claimed.transaction } : {}), openTransaction: opened.transaction, channel: record.channel, payer: record.payer, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, refundOfUnusedTokens: true },
+      };
+      const responseText = JSON.stringify({ ...upstream, reddi });
+      if (!claimed.ok) {
+        // The buyer has its answer; being paid for it is now this provider's to finish. The sweep sends the claim again for as long as the channel lives.
+        log({ event: "upto_claim_pending", requestId, channel: record.channel, charged: amounts.charged, reason: claimed.reason, ...(claimed.transaction ? { transaction: claimed.transaction } : {}), alert: true });
+        return new Response(responseText, { status: 200, headers: { ...JSON_HEADERS, [PAYMENT_RESPONSE_HEADER]: encodePaymentResponse({ success: false, errorReason: "settlement_pending", transaction: claimed.transaction ?? "", network: signingCaip2, payer: record.payer }) } });
+      }
+      let receiptHeader: string | undefined;
+      try {
+        const statement = {
+          schemaVersion: "reddi.receipt.v2",
+          providerId: config.wallet,
+          declaredModel: config.model,
+          requestHash: bodyHash,
+          responseHash: sha256Hex(responseText),
+          payment: {
+            network: config.network,
+            txSignature: claimed.transaction,
+            currency,
+            mint: ut.mint,
+            amount: charged.toString(),
+            fee: fee > 0n ? { amount: fee.toString(), treasury: ESCROW_PROTOCOL_TREASURY.toBase58() } : { amount: "0" },
+            payer: record.payer,
+            settlement: "direct",
+          },
+          issuedAt: (deps.now?.() ?? new Date()).toISOString(),
+        } as ReddiReceiptV2;
+        const signed = await signReddiReceiptV2(statement, deps.signMessage);
+        const encoded = Buffer.from(JSON.stringify(signed), "utf8").toString("base64url");
+        if (encoded.length <= MAX_RECEIPT_HEADER_CHARS) receiptHeader = encoded;
+      } catch {
+        log({ event: "receipt_failed", requestId, rail: UPTO_RAIL });
+      }
+      log({ event: "paid_call", requestId, rail: UPTO_RAIL, transaction: claimed.transaction, channel: record.channel, charged: amounts.charged, fee: amounts.fee, refund: amounts.refund, currency, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, receipt: receiptHeader !== undefined });
+      return new Response(responseText, {
+        status: 200,
+        headers: {
+          ...JSON_HEADERS,
+          [PAYMENT_RESPONSE_HEADER]: encodePaymentResponse({ success: true, transaction: claimed.transaction, network: signingCaip2, payer: record.payer, amount: charged.toString(), extra: { settlement: "direct", rail: UPTO_RAIL, fee: fee.toString(), refunded: (ut.ceiling - charged).toString(), openTransaction: opened.transaction } }),
+          ...(receiptHeader ? { [PROVIDER_RECEIPT_HEADER]: receiptHeader } : {}),
+        },
+      });
+    } finally {
+      uptoBook.leave(view.channel);
+    }
   }
 
   /** One paid request on a direct rail, as its path hands it over. */
@@ -2212,5 +2451,5 @@ export function createProviderHandler(config: ProviderConfig, deps: ProviderDeps
     return refuse(404, "not_found", "No such route.");
   }
   const settleDueBudgets = async () => (budgetDesk ? budgetDesk.settleDue() : []);
-  return Object.assign(handle, { settleDueSessions, settleDueBudgets, warmUp, refundUnservedExact, reconcileExact });
+  return Object.assign(handle, { settleDueSessions, settleDueBudgets, warmUp, refundUnservedExact, reconcileExact, sweepUpto });
 }

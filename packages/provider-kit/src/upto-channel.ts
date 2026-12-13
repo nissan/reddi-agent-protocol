@@ -28,6 +28,13 @@ export const channelTreasuryOwner = (network: "solana-devnet" | "solana-mainnet-
 
 const SETTLE_AND_SEAL = 4;
 const DISTRIBUTE = 7;
+const RECLAIM = 9;
+/**
+ * A channel's own rent comes back only once the chain is this many slots past
+ * the slot it was opened at (about 10 minutes): the program keeps the address
+ * taken until then so it can never hold a second channel.
+ */
+export const CHANNEL_OPEN_SLOT_WINDOW = 1_500n;
 /** The length of a channel account, and where its fields sit. */
 export const CHANNEL_ACCOUNT_BYTES = 256;
 export const CHANNEL_STATUS_OPEN = 0;
@@ -44,12 +51,15 @@ export function voucherMessage(channel: PublicKey, cumulativeAmount: bigint, exp
 }
 
 /**
- * The key that signs vouchers for this provider's channels, derived from the
- * wallet key so no second secret is kept. A voucher alone moves nothing: the
- * claim also needs the wallet's own signature as the channel's payee.
+ * The key that signs vouchers for one of this provider's channels, derived
+ * from the wallet key and a context so no second secret is kept and a stopped
+ * provider can sign again after it starts. The kit's context is the request
+ * the channel was offered for, so a channel opened for one request names a
+ * signer that fits no other. A voucher alone moves nothing: the claim also
+ * needs the wallet's own signature as the channel's payee.
  */
-export function voucherSigner(walletSecretKey: Uint8Array): { publicKey: PublicKey; sign(message: Uint8Array): Buffer } {
-  const seed = createHmac("sha256", Buffer.from(walletSecretKey.subarray(0, 32))).update("reddi.provider-kit.x402-upto.voucher.v1").digest();
+export function voucherSigner(walletSecretKey: Uint8Array, context: string): { publicKey: PublicKey; sign(message: Uint8Array): Buffer } {
+  const seed = createHmac("sha256", Buffer.from(walletSecretKey.subarray(0, 32))).update(`reddi.provider-kit.x402-upto.voucher.v1|${context}`).digest();
   const keypair = Keypair.fromSeed(seed);
   const privateKey = createPrivateKey({ key: Buffer.concat([PKCS8_ED25519_PREFIX, seed]), format: "der", type: "pkcs8" });
   return { publicKey: keypair.publicKey, sign: (message) => edSign(null, message, privateKey) };
@@ -152,6 +162,22 @@ export function distributeInstruction(input: {
       ...input.recipients.map((entry) => writable(account(entry.recipient))),
     ],
     data: Buffer.concat([Buffer.from([DISTRIBUTE]), count, ...entries]),
+  });
+}
+
+/**
+ * Gives a paid-out channel's rent back to whoever paid it at open. Anyone may
+ * send it, it needs no signature, and the program refuses it until the open
+ * slot window has passed.
+ */
+export function reclaimInstruction(channel: PublicKey, rentPayer: PublicKey): TransactionInstruction {
+  return new TransactionInstruction({
+    programId: PAYMENT_CHANNELS_PROGRAM,
+    keys: [
+      { pubkey: channel, isSigner: false, isWritable: true },
+      { pubkey: rentPayer, isSigner: false, isWritable: true },
+    ],
+    data: Buffer.from([RECLAIM]),
   });
 }
 
