@@ -532,6 +532,8 @@ export class UptoBook {
     if (failed.reason === "channel_closed") {
       // Sealed by an earlier transaction of this provider that was not seen to land.
       const status = record.status === "claim_signed" && BigInt(record.charged ?? "0") > 0n ? "claimed" : "returned";
+      // Which transaction sealed it was not seen here, so the amount on record is this provider's best knowledge, not a reading.
+      this.deps.log({ event: "upto_channel_closed_unseen", channel: record.channel, recordedAs: status, alert: status === "claimed" });
       await this.note({ ...record, status, atMs: this.deps.now() });
       return status;
     }

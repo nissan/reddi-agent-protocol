@@ -431,6 +431,31 @@ What is particular to it:
 - **The start fails with a clear message** if the two packages are missing or at another version. The Solana charge draft can still change, so the kit runs only the versions it was checked against.
 - A request that carries two payments (`Authorization: Payment` with `PAYMENT-SIGNATURE` or a RAP header) is refused before either is read.
 
+## Standard upto payments (optional)
+
+A buyer on an unmodified x402 version 2 client can also pay you with the standard `upto` scheme: it deposits the most the call can cost, you are paid what the call used, and the rest goes back to the buyer in the same transaction. Switch it on in `provider.json`:
+
+```json
+"payments": { "upto": { "enabled": true } }
+```
+
+Your 402 then offers `upto` beside RAP escrow. The deposit sits in a payment channel of the Solana Foundation's payment-channels program, not in RAP escrow, so there is no judge, no rating and no delivery check. What happens on a call:
+
+1. The buyer's client builds a transaction that opens a channel for the ceiling (the request's input plus its output limit at your list price) and sends it to you unsent. The reference checks from `@x402/svm` (pinned to 2.34.0) run inside your provider; your wallet signs as fee payer, sends it and waits for it to land.
+2. The model runs.
+3. Your provider closes the channel in one transaction of its own: the real cost to your wallet, the RAP fee from your wallet to the treasury at the escrow rate, and everything else back to the buyer. A transaction lands whole or not at all, so you are never paid from a channel without the fee being paid too.
+
+What you take on by switching it on:
+
+- **Your wallet pays the network fees and fronts rent** for every channel: about 0.00175 SOL is out while a call runs and about 0.001 SOL stays out after it, until the channels program lets the rent be taken back (1,500 slots after the open, roughly ten minutes). The kit takes it back by itself, several channels to a transaction. `payments.upto.maxOpenChannels` (default 50) is the most channels that may hold your rent at once; at the limit the 402 stops offering `upto` until some come back. Keep enough SOL in the wallet for that many.
+- **If the model fails, the channel is closed at zero** and the buyer's whole deposit goes back. You are out the network fees of the open and the close.
+- **The answer is delivered before the close is confirmed.** If the close is not seen to land, the buyer still has its answer and your provider keeps sending the close for the same amount for as long as the channel lives (the model's time limit plus three minutes). After that only a close at zero is possible and the call is unpaid; it is logged with `alert: true`.
+- **A payment is good for one request.** Each offer names a voucher key that your provider derives from its wallet key and the request's body. A channel opened for one request cannot pay another, and one channel pays one call. An offer is good for about two minutes.
+- **Channels are written to `.rap-provider/upto-channels.jsonl`** (`payments.upto.file`) before the open is sent. A channel left open by a stop is closed at zero at the next start, so the buyer has its deposit back without waiting; a close that was signed before the stop is looked up, never guessed at. If your provider never comes back, the buyer can take the deposit back by itself after 15 minutes.
+- `payments.upto.maxFailedSettlesPerHour` (default 20) withdraws the offer for the rest of an hour after that many opens that reached the network and failed.
+- USDC chat providers only; not media or decision providers, and not serverless hosts.
+
+
 ## Sessions: several calls, one settle
 
 An agent that makes many small calls to you can lock one escrow and use it for all of them, so it pays one lock and you send one settle. The buyer sends the same `x402-payment` header on every call, plus `x402-session-sequence: 1`, `2`, `3` and so on.
