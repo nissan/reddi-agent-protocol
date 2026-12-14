@@ -169,8 +169,11 @@ test("one call returns a cited brief and bills the four model calls together", a
   assert.doesNotMatch(text, /coingecko/i);
   assert.deepEqual(body.usage, { prompt_tokens: 400, completion_tokens: 200, total_tokens: 600 });
   assert.equal(seen.length, 4);
-  // Each call gets a share of the buyer's output limit; together they cannot pass it.
-  assert.ok(seen.reduce((n, r) => n + r.max_tokens, 0) <= 24000);
+  // Each specialist gets a share of the buyer's output limit; the composer runs last and gets what they left
+  // (three specialists answered with 50 tokens each), so together they cannot pass it.
+  const limitOf = (name: keyof Prompts) => seen.find((r) => r.messages[0]!.content === PROMPTS[name])!.max_tokens;
+  assert.deepEqual(["market", "liquidity", "safety"].map((n) => limitOf(n as keyof Prompts)), [6720, 6720, 6720]);
+  assert.equal(limitOf("composer"), 24000 - 3 * 50);
   // A specialist sees only its own pack.
   const marketPack = JSON.parse(seen.find((r) => r.messages[0]!.content === PROMPTS.market)!.messages[1]!.content) as { role: string; observations: Array<{ id: string }> };
   assert.equal(marketPack.role, "market");
