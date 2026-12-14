@@ -306,6 +306,18 @@ rap-provider agent-registry register              # about 0.01 SOL from the prov
 
 On mainnet, `register` and `update` also need `--mainnet`, so a real spend is never a typo away from a dry run. `rap-provider agent-registry status` checks both sides of the link. `rap-provider agent-registry update` fixes the registry side if it drifted. A price or endpoint change needs no registry transaction: the file is served from your current config. Running `register` again sends nothing twice, and it picks up an asset your wallet already owns.
 
+### The Metaplex Agent Registry
+
+The [Metaplex Agent Registry](https://github.com/metaplex-foundation/mpl-agent) reads the same registration file. Add `--registry metaplex` to the same commands:
+
+```bash
+rap-provider agent-registry register --registry metaplex --dry-run
+rap-provider agent-registry register --registry metaplex   # about 0.0033 SOL from the provider wallet
+rap-provider agent-registry status --registry metaplex
+```
+
+Registering there attaches an agent identity to a Metaplex Core asset, which takes control of the asset. The asset the Solana Agent Registry made is controlled by that registry, so the kit mints a second asset that your provider wallet owns and controls, and registers it in the same transaction (asset rent about 0.0027 SOL, identity rent about 0.0006 SOL). It writes the asset into `provider.json` as `solanaAgentRegistry.metaplexAsset` (or set `RAP_METAPLEX_AGENT_ASSET`), and once you restart or redeploy, your ADL and registration file list both assets. The Metaplex registry has no agent-wallet field, so the link holds when your wallet owns and controls the asset and its identity points at your own registration file. The same checks run before anything is signed: the file must be served, the wallet must hold enough SOL, and mainnet needs `--mainnet`. Running it again sends nothing twice. This kit version cannot change the address a Metaplex registration points at, so keep `publicUrl` stable once registered.
+
 ## Configuration
 
 | Field | Meaning |

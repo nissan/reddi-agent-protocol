@@ -257,8 +257,17 @@ export interface AgentRegistryRecord {
   network: AdlNetwork;
   /** The registry the record was read from. 8004-solana when left out. */
   registry?: SolanaAgentRegistryName;
-  /** The record's agent wallet; null or undefined when none is set. */
+  /** The record's agent wallet; null or undefined when none is set. 8004-solana only. */
   agentWallet?: string | null;
+  /**
+   * Metaplex only: whether the agent identity account derived from the asset
+   * exists, and the asset's owner and update authority. The Metaplex registry
+   * has no agent wallet, so the link holds when both are the ADL's `payTo`:
+   * nobody else can then move the asset or change its identity record.
+   */
+  identity?: boolean;
+  owner?: string | null;
+  updateAuthority?: string | null;
 }
 
 export interface AgentRegistryLink {
@@ -270,7 +279,11 @@ export interface AgentRegistryLink {
 /**
  * Whether a provider's ADL and a registry record point at each other: the
  * ADL pays on the record's network, names the asset on that network's
- * registry, and the record's agent wallet is the ADL's `payTo`.
+ * registry, and the registry side belongs to the ADL's `payTo`. On
+ * 8004-solana that is the record's agent wallet. On Metaplex it is the agent
+ * identity account existing, with the asset's owner and update authority both
+ * the `payTo`. (Whether the record points at the provider's own registration
+ * file is for the caller, which knows where that file is served.)
  */
 export function checkAgentRegistryLink(doc: AdlDocument, record: AgentRegistryRecord): AgentRegistryLink {
   const read = providerTermsFromAdl(doc);
@@ -282,7 +295,13 @@ export function checkAgentRegistryLink(doc: AdlDocument, record: AgentRegistryRe
   if (!adlAgentRegistrations(doc).some((r) => r.agentId === record.asset && r.agentRegistry === registry)) {
     problems.push(`ADL side: extensions.identity.registrations does not name ${record.asset} on ${registry}`);
   }
-  if (!record.agentWallet) problems.push(`registry side: ${record.asset} has no agent wallet; it must be the ADL payTo ${terms.payTo}`);
+  if ((record.registry ?? DEFAULT_SOLANA_AGENT_REGISTRY) === "metaplex") {
+    if (record.identity !== true) problems.push(`registry side: ${record.asset} has no Metaplex agent identity`);
+    for (const [label, value] of [["owner", record.owner], ["update authority", record.updateAuthority]] as const) {
+      if (!value) problems.push(`registry side: ${record.asset} has no ${label}; it must be the ADL payTo ${terms.payTo}`);
+      else if (value !== terms.payTo) problems.push(`registry side: ${record.asset} has ${label} ${value}, not the ADL payTo ${terms.payTo}`);
+    }
+  } else if (!record.agentWallet) problems.push(`registry side: ${record.asset} has no agent wallet; it must be the ADL payTo ${terms.payTo}`);
   else if (record.agentWallet !== terms.payTo) problems.push(`registry side: ${record.asset} has agent wallet ${record.agentWallet}, not the ADL payTo ${terms.payTo}`);
   return { linked: problems.length === 0, problems };
 }

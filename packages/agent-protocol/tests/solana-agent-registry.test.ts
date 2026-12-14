@@ -224,23 +224,23 @@ describe('RAP-REGFILE-S2: the link is reported registry by registry', () => {
   it('reports the registry whose agent wallet is not payTo as not linked, names the side, and still reports the other as linked', () => {
     const report = checkAgentRegistryLinks(doc, [
       { asset: ASSET, network: 'solana-devnet', agentWallet: PAY_TO },
-      { asset: MPLX_ASSET, network: 'solana-devnet', registry: 'metaplex', agentWallet: OTHER },
+      { asset: MPLX_ASSET, network: 'solana-devnet', registry: 'metaplex', identity: true, owner: OTHER, updateAuthority: OTHER },
     ]);
     assert.deepEqual(report.map((r) => [r.registry, r.asset, r.linked]), [['8004-solana', ASSET, true], ['metaplex', MPLX_ASSET, false]]);
     assert.deepEqual(report[0].problems, []);
-    assert.equal(report[1].problems.length, 1);
-    assert.match(report[1].problems[0], /^registry side: .* not the ADL payTo/);
+    assert.equal(report[1].problems.length, 2);
+    assert.match(report[1].problems[0], /^registry side: .* owner .* not the ADL payTo/);
   });
   it('links both when both sides hold', () => {
     const report = checkAgentRegistryLinks(doc, [
-      { asset: MPLX_ASSET, network: 'solana-devnet', registry: 'metaplex', agentWallet: PAY_TO },
+      { asset: MPLX_ASSET, network: 'solana-devnet', registry: 'metaplex', identity: true, owner: PAY_TO, updateAuthority: PAY_TO },
       { asset: ASSET, network: 'solana-devnet', agentWallet: PAY_TO },
     ]);
     assert.deepEqual(report.map((r) => r.linked), [true, true]);
     assert.deepEqual(report.map((r) => r.registry), ['8004-solana', 'metaplex']);
   });
   it('does not link an asset on a registry the ADL names it on only for the other registry', () => {
-    const link = checkAgentRegistryLink(doc, { asset: ASSET, network: 'solana-devnet', registry: 'metaplex', agentWallet: PAY_TO });
+    const link = checkAgentRegistryLink(doc, { asset: ASSET, network: 'solana-devnet', registry: 'metaplex', identity: true, owner: PAY_TO, updateAuthority: PAY_TO });
     assert.equal(link.linked, false);
     assert.match(link.problems[0], /^ADL side: .*1DREGFgysWYxLnRnKQnwrxnJQeSMk2HmGaC6whw2B2p/);
   });
@@ -250,7 +250,7 @@ describe('RAP-REGFILE-S2: the link is reported registry by registry', () => {
     assert.match(report[1].problems[0], /^registry side: no record was read/);
   });
   it('reports a look-alike record the ADL does not name as not linked, on the ADL side', () => {
-    const report = checkAgentRegistryLinks(doc, [{ asset: OTHER, network: 'solana-devnet', registry: 'metaplex', agentWallet: PAY_TO }]);
+    const report = checkAgentRegistryLinks(doc, [{ asset: OTHER, network: 'solana-devnet', registry: 'metaplex', identity: true, owner: PAY_TO, updateAuthority: PAY_TO }]);
     const lookAlike = report.find((r) => r.asset === OTHER)!;
     assert.equal(lookAlike.linked, false);
     assert.match(lookAlike.problems[0], /^ADL side/);
@@ -301,5 +301,29 @@ describe('RAP-REGFILE-S4: an ADL with one registration gives the file v1.0.3 gav
   });
   it('writes the same ADL entry as before for the default registry', () => {
     assert.deepEqual(adlAgentRegistrations(withAdlAgentRegistration(buildProviderAdl(input), 'solana-devnet', ASSET)), [{ agentId: ASSET, agentRegistry: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1:8oo4J9tBB3Hna1jRQ3rWvJjojqM5DYTDJo5cejUuJy3C' }]);
+  });
+});
+
+describe('RAP-MPLX-LINK: the Metaplex link belongs to payTo (#1468)', () => {
+  const doc = withAdlAgentRegistration(buildProviderAdl(input), 'solana-devnet', MPLX_ASSET, 'metaplex');
+  const record = { asset: MPLX_ASSET, network: 'solana-devnet' as const, registry: 'metaplex' as const, identity: true, owner: PAY_TO, updateAuthority: PAY_TO };
+  it('links when the identity exists and payTo owns and controls the asset', () => {
+    assert.deepEqual(checkAgentRegistryLink(doc, record), { linked: true, problems: [] });
+  });
+  it('does not link without the identity account', () => {
+    const link = checkAgentRegistryLink(doc, { ...record, identity: false });
+    assert.deepEqual(link.problems, [`registry side: ${MPLX_ASSET} has no Metaplex agent identity`]);
+  });
+  it('does not link when someone else owns the asset, or someone else can change it', () => {
+    assert.match(checkAgentRegistryLink(doc, { ...record, owner: OTHER }).problems.join(), /owner .* not the ADL payTo/);
+    assert.match(checkAgentRegistryLink(doc, { ...record, updateAuthority: OTHER }).problems.join(), /update authority .* not the ADL payTo/);
+    assert.match(checkAgentRegistryLink(doc, { ...record, updateAuthority: null }).problems.join(), /has no update authority/);
+  });
+  it('ignores an agent wallet on Metaplex: it is not part of that registry', () => {
+    assert.equal(checkAgentRegistryLink(doc, { ...record, agentWallet: OTHER }).linked, true);
+  });
+  it('keeps 8004-solana on the agent wallet', () => {
+    const d = withAdlAgentRegistration(buildProviderAdl(input), 'solana-devnet', ASSET);
+    assert.equal(checkAgentRegistryLink(d, { asset: ASSET, network: 'solana-devnet', owner: PAY_TO, updateAuthority: PAY_TO, identity: true }).linked, false);
   });
 });
