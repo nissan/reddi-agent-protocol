@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { SOLANA_GENESIS_HASHES } from "@redditech/x402-solana";
 import { runCli } from "../src/cli.js";
+import { parseProviderConfig } from "../src/config.js";
 import { formatDoctor, runDoctor } from "../src/doctor.js";
 import { agentAddress } from "../src/registry.js";
 import { startProvider } from "../src/server.js";
@@ -76,6 +77,50 @@ test("a frozen or missing treasury account fails, a frozen payout account fails 
 
   const paused = await run(fakeChain(null), { pausedCurrencies: ["USDC"] });
   assert.deepEqual([statusOf(paused, "Payments"), paused.ok], ["warn", true]);
+});
+
+test("standard payments: nothing is added while they are off, and each thing they need has its own line when they are on", async () => {
+  const run = (file: Record<string, unknown>, extra: Partial<Parameters<typeof runDoctor>[0]> = {}, chain = fakeChain(null)) =>
+    runDoctor({ config: config(file as never), chain, key, fetchImpl: okFetch, canWrite: () => true, mppPackages: () => ({ ok: true }), ...extra });
+  const names = ["Standard payments", "Standard payment account", "Standard payment fees", "Standard payment record", "MPP packages"];
+
+  const off = await run({});
+  assert.deepEqual(off.checks.filter((c) => names.includes(c.name)), []);
+
+  const exact = await run({ payments: { exact: { enabled: true } } });
+  assert.deepEqual(names.map((n) => statusOf(exact, n)), ["pass", undefined, "pass", "pass", undefined], formatDoctor(exact));
+  assert.match(exact.checks.find((c) => c.name === "Standard payments")!.detail, /x402 exact: .*no refund of unused tokens, no judge and no rating/);
+
+  const both = await run({ payments: { exact: { enabled: true }, mppCharge: { enabled: true } } });
+  assert.deepEqual(names.map((n) => statusOf(both, n)), ["pass", undefined, "pass", "pass", "pass"]);
+  assert.match(both.checks.find((c) => c.name === "Standard payments")!.detail, /x402 exact and MPP charge/);
+
+  // The optional packages are missing or at another version: the provider would not start.
+  const missing = await run({ payments: { mppCharge: { enabled: true } } }, { mppPackages: () => ({ ok: false, message: "MPP charge needs @solana/pay-kit 0.15.1 installed beside the kit (found 0.14.0): npm install x" }) });
+  const packages = missing.checks.find((c) => c.name === "MPP packages")!;
+  assert.deepEqual([packages.status, missing.ok], ["fail", false]);
+  assert.match(packages.detail, /found 0\.14\.0\)$/);
+  assert.match(packages.fix!, /npm install @solana\/pay-kit@0\.15\.1 mppx@0\.22\.14/);
+
+  // The record file cannot be written: a paid call that was not served could not be refunded after a restart.
+  const noDisk = await run({ payments: { exact: { enabled: true, file: "/nowhere/exact.jsonl" } } }, { canWrite: (directory) => directory !== dirname(resolve("/nowhere/exact.jsonl")) });
+  assert.deepEqual([statusOf(noDisk, "Standard payment record"), statusOf(noDisk, "Payment memory"), noDisk.ok], ["fail", "pass", false]);
+
+  // A frozen token account with a recovery account ready is a warning for escrow payouts, and a failure for standard payments.
+  const frozen = fakeChain(null);
+  frozen.accounts.set(ata(provider.publicKey).toBase58(), tokenAccount(provider.publicKey, 2));
+  const recovery = Keypair.generate().publicKey;
+  frozen.accounts.set(recovery.toBase58(), tokenAccount(provider.publicKey));
+  const frozenRun = await run({ payoutAccount: recovery.toBase58(), payments: { exact: { enabled: true } } }, {}, frozen);
+  assert.deepEqual([statusOf(frozenRun, "USDC token account"), statusOf(frozenRun, "Standard payment account"), frozenRun.ok], ["warn", "fail", false], formatDoctor(frozenRun));
+
+  // Enough SOL to pass the wallet line, but not many sponsored payments.
+  const low = fakeChain(null);
+  low.accounts.set(provider.publicKey.toBase58(), { ...low.accounts.get(provider.publicKey.toBase58())!, lamports: 15_000_000n });
+  const lowRun = await run({ payments: { exact: { enabled: true } } }, {}, low);
+  const fees = lowRun.checks.find((c) => c.name === "Standard payment fees")!;
+  assert.deepEqual([statusOf(lowRun, "Wallet balance"), fees.status, lowRun.ok], ["pass", "warn", true]);
+  assert.match(fees.detail, /only about 1500 of them/);
 });
 
 test("the wrong cluster stops the run at the RPC line", async () => {
@@ -199,4 +244,76 @@ test("start serves a paid call over HTTP end to end", async () => {
   } finally {
     await started.close();
   }
+});
+
+test("init --media writes a speech, image or video provider's config that parses", async () => {
+  for (const kind of ["speech", "image", "video"] as const) {
+    const path = join(mkdtempSync(join(tmpdir(), "rap-cli-")), "provider.json");
+    const a = io();
+    assert.equal(await runCli(["init", "--media", kind, "--config", path, "--wallet", provider.publicKey.toBase58()], a.io), 0, a.err.join("\n"));
+    const parsed = parseProviderConfig(JSON.parse(readFileSync(path, "utf8")), {});
+    assert.ok(parsed.ok, parsed.ok ? "" : parsed.errors.join("; "));
+    assert.equal(parsed.ok && parsed.config.media?.kind, kind);
+    assert.equal(parsed.ok && parsed.config.budgets.enabled, true);
+    assert.equal(parsed.ok && parsed.config.outputUnit?.unit, kind === "image" ? "image" : "second");
+  }
+  const bad = io();
+  assert.equal(await runCli(["init", "--media", "music", "--config", join(mkdtempSync(join(tmpdir(), "rap-cli-")), "provider.json")], bad.io), 1);
+  assert.match(bad.err[0], /--media must be speech, image or video/);
+});
+
+test("standard upto: nothing is added while it is off, and its account, rent and record each have a line when it is on", async () => {
+  const run = (file: Record<string, unknown>, extra: Partial<Parameters<typeof runDoctor>[0]> = {}, chain = fakeChain(null)) =>
+    runDoctor({ config: config(file as never), chain, key, fetchImpl: okFetch, canWrite: () => true, ...extra });
+  const names = ["Standard upto payments", "Standard upto account", "Standard upto rent", "Standard upto record"];
+
+  const off = await run({});
+  assert.deepEqual(off.checks.filter((c) => names.includes(c.name)), []);
+
+  // The test wallet holds 0.05 SOL: enough rent for 28 channels at once.
+  const on = await run({ payments: { upto: { enabled: true, maxOpenChannels: 20 } } });
+  assert.deepEqual(names.map((n) => statusOf(on, n)), ["pass", undefined, "pass", "pass"], formatDoctor(on));
+  assert.match(on.checks.find((c) => c.name === "Standard upto payments")!.detail, /no judge and no rating/);
+  // It adds none of the fixed-price rails' lines.
+  assert.equal(statusOf(on, "Standard payments"), undefined);
+
+  const tight = await run({ payments: { upto: { enabled: true } } });
+  const rent = tight.checks.find((c) => c.name === "Standard upto rent")!;
+  assert.deepEqual([rent.status, tight.ok], ["warn", true]);
+  assert.match(rent.detail, /about 28 at once, and payments\.upto\.maxOpenChannels allows 50/);
+
+  const noDisk = await run({ payments: { upto: { enabled: true, maxOpenChannels: 20, file: "/nowhere/upto.jsonl" } } }, { canWrite: (directory) => directory !== dirname(resolve("/nowhere/upto.jsonl")) });
+  assert.deepEqual([statusOf(noDisk, "Standard upto record"), noDisk.ok], ["fail", false]);
+
+  // A channel pays only into the wallet's own token account, whatever recovery account escrow payouts use.
+  const frozen = fakeChain(null);
+  frozen.accounts.set(ata(provider.publicKey).toBase58(), tokenAccount(provider.publicKey, 2));
+  const recovery = Keypair.generate().publicKey;
+  frozen.accounts.set(recovery.toBase58(), tokenAccount(provider.publicKey));
+  const frozenRun = await run({ payoutAccount: recovery.toBase58(), payments: { upto: { enabled: true, maxOpenChannels: 20 } } }, {}, frozen);
+  assert.deepEqual([statusOf(frozenRun, "Standard upto account"), frozenRun.ok], ["fail", false], formatDoctor(frozenRun));
+});
+
+test("a System One provider's model line comes from one unpaid test decision", async () => {
+  const systemOne = { upstream: { provider: "systemone", baseUrl: "http://127.0.0.1:11434/v1", model: "clef-flash" }, decision: { answers: "boolean", question: "Is this safe to act on?" }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true } };
+  const sent: { url: string; body: { model: string; questions: Record<string, { type: string }> } }[] = [];
+  const answering = (status: number, body: unknown) => async (url: string, init?: { body?: string }) => { sent.push({ url, body: init?.body ? JSON.parse(init.body) : undefined }); return { ok: status === 200, status, json: async () => body }; };
+  const run = (fetchImpl: unknown) => runDoctor({ config: config(systemOne as never), chain: fakeChain(null), key, fetchImpl: fetchImpl as never, canWrite: () => true });
+  const good = await run(answering(200, { model: "clef-flash:9b", answers: { decision: { type: "noul", noul: 0.93 } } }));
+  const line = good.checks.find((c) => c.name === "Model")!;
+  assert.equal(line.status, "pass", line.detail);
+  assert.match(line.detail, /clef-flash answered a test decision in \d+ ms, with probabilities/);
+  const asked = sent.find((r) => r.url.endsWith("/systemone"))!;
+  assert.equal(asked.url, "http://127.0.0.1:11434/v1/systemone");
+  assert.deepEqual([asked.body.model, asked.body.questions.decision.type], ["clef-flash", "noul"]);
+  assert.equal(good.checks.some((c) => c.name === "Cold start"), false, "no chat request is sent to a decision model");
+  // A chat model at that address answers something else: a failure that says what was expected.
+  const wrongShape = (await run(answering(200, { answers: { decision: { type: "noul", noul: "yes" } } }))).checks.find((c) => c.name === "Model")!;
+  assert.equal(wrongShape.status, "fail");
+  assert.match(wrongShape.detail, /not with a probability from 0 to 1/);
+  const missing = (await run(answering(404, {}))).checks.find((c) => c.name === "Model")!;
+  assert.equal(missing.status, "fail");
+  assert.match(missing.fix!, /new enough to serve \/v1\/systemone/);
+  const down = (await run(async () => { throw new Error("ECONNREFUSED"); })).checks.find((c) => c.name === "Model")!;
+  assert.match(down.detail, /could not be reached/);
 });

@@ -4,11 +4,26 @@
  * Claude through the Anthropic API.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { mockDecision } from "./decision.js";
+import { mockDecision, mockSystemOneAnswer, type SystemOneQuestion } from "./decision.js";
 
 export interface UpstreamMessage {
   role: string;
   content: string;
+}
+
+/**
+ * Who pays for a call, as the handler verified it before the model is asked:
+ * a pooled Budget (its address and which opening of it), a session lock or a
+ * single-call lock (the escrow and the slot it was locked in).
+ */
+export interface UpstreamCaller {
+  /** "direct": a standard payment (x402 exact, x402 upto, MPP charge), which names only its payer. */
+  payment: "budget" | "session" | "lock" | "direct";
+  /** The Budget's address, the lock's escrow, or the payer of a standard payment. */
+  account: string;
+  /** The Budget's or the lock's `created_slot`: an address can be used again later. */
+  createdSlot: string;
+  payer: string;
 }
 
 export interface UpstreamRequest {
@@ -16,13 +31,44 @@ export interface UpstreamRequest {
   messages: UpstreamMessage[];
   temperature?: number;
   max_tokens: number;
+  /** Set by the handler on every paid call. A chat model ignores it; media jobs are kept per caller. */
+  caller?: UpstreamCaller;
   /** Constrained output for a decision call (`{ type: "json_schema", ... }`). Sent to OpenAI-compatible servers; Claude is checked by the kit instead. */
   response_format?: Record<string, unknown>;
+}
+
+/** One input and the one typed question a System One decision model is asked about it. */
+export interface DecideRequest {
+  model: string;
+  /** The buyer's input. */
+  state: string;
+  question: SystemOneQuestion;
 }
 
 export interface Upstream {
   /** Resolves with the upstream's JSON answer. Rejects when there is no usable answer. */
   createChatCompletion(request: UpstreamRequest): Promise<Record<string, unknown>>;
+  /**
+   * A System One decision model: resolves with its answer to the question
+   * (`{ type, choice, probabilities, confidence }` or `{ type, noul }`), as
+   * the server sent it. The handler checks it. Rejects when the server did
+   * not answer.
+   */
+  decide?(request: DecideRequest): Promise<{ model?: string; answer: unknown }>;
+  /**
+   * True for a call that does no model work (a media job's status or collect).
+   * Such a Budget call is not turned away by `capacity.busyCheck`: the GPU is
+   * busy with the very job the buyer is asking about.
+   */
+  light?(messages: UpstreamMessage[]): boolean;
+  /**
+   * A media provider's price for a standard payment: reads the request's
+   * one-call job before any payment is asked for or taken and returns the most
+   * units it can cost. Throws `UpstreamRefusal` for anything a standard payment
+   * cannot buy (another action, a job the provider would refuse) and, when
+   * `paying` is set, while another job is running.
+   */
+  quote?(messages: UpstreamMessage[], paying?: boolean): { units: number };
 }
 
 type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
@@ -48,9 +94,28 @@ export function openAiBody(baseUrl: string, request: UpstreamRequest): Record<st
   } catch {
     // Not a URL: send the request as it is.
   }
-  if (host !== "api.openai.com") return { ...request, stream: false };
-  const { max_tokens, ...rest } = request;
+  // Who pays is the kit's business, not the model server's.
+  const { caller: _caller, ...sent } = request;
+  if (host !== "api.openai.com") return { ...sent, stream: false };
+  const { max_tokens, ...rest } = sent;
   return { ...rest, max_completion_tokens: max_tokens, stream: false };
+}
+
+/**
+ * The provider itself turns the request down (a job over its limits, a task
+ * that is not ready), as opposed to a model that failed. The handler passes
+ * `code` and the message on to the buyer with `status`, charges nothing, and
+ * does not count it against the model.
+ */
+export class UpstreamRefusal extends UpstreamError {
+  readonly code: string;
+  readonly retryAfterSeconds?: number;
+  constructor(status: number, code: string, message: string, retryAfterSeconds?: number) {
+    super(message, status);
+    this.name = "UpstreamRefusal";
+    this.code = code;
+    if (retryAfterSeconds !== undefined) this.retryAfterSeconds = retryAfterSeconds;
+  }
 }
 
 export function createOpenAiCompatibleUpstream(options: { baseUrl: string; apiKey?: string; timeoutMs?: number; fetchImpl?: FetchLike }): Upstream {
@@ -83,9 +148,54 @@ export function createOpenAiCompatibleUpstream(options: { baseUrl: string; apiKe
   };
 }
 
+/** The name the kit gives its one question in a `/v1/systemone` request. */
+const SYSTEM_ONE_QUESTION = "decision";
+
+/**
+ * A System One decision model behind a `/v1/systemone` server (Ollama and LM
+ * Studio serve it; `examples/systemone-gliner` serves it for an encoder
+ * classifier). The model reads the input and answers one typed question with
+ * probabilities, in one pass. It does not chat.
+ */
+export function createSystemOneUpstream(options: { baseUrl: string; apiKey?: string; timeoutMs?: number; fetchImpl?: FetchLike }): Upstream {
+  const fetchImpl = options.fetchImpl ?? (fetch as unknown as FetchLike);
+  return {
+    async createChatCompletion() {
+      throw new UpstreamError("a System One model answers decisions only");
+    },
+    async decide(request) {
+      let response: Awaited<ReturnType<FetchLike>>;
+      try {
+        response = await fetchImpl(`${options.baseUrl}/systemone`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}) },
+          body: JSON.stringify({ model: request.model, state: request.state, questions: { [SYSTEM_ONE_QUESTION]: request.question } }),
+          signal: AbortSignal.timeout(options.timeoutMs ?? 120_000),
+        });
+      } catch {
+        // The cause is not passed on: it can carry the request, key included.
+        throw new UpstreamError("the model could not be reached");
+      }
+      if (!response.ok) throw new UpstreamError(`the model answered with status ${response.status}`, response.status);
+      let body: unknown;
+      try {
+        body = await response.json();
+      } catch {
+        throw new UpstreamError("the model's answer was not JSON");
+      }
+      const record = body && typeof body === "object" ? (body as { model?: unknown; answers?: unknown }) : {};
+      const answers = record.answers && typeof record.answers === "object" ? (record.answers as Record<string, unknown>) : {};
+      return { ...(typeof record.model === "string" ? { model: record.model } : {}), answer: answers[SYSTEM_ONE_QUESTION] };
+    },
+  };
+}
+
 /** A canned answer with a usage report, for trying the payment flow without a model. */
 export function createMockUpstream(): Upstream {
   return {
+    async decide(request) {
+      return { model: request.model, answer: mockSystemOneAnswer(request.question) };
+    },
     async createChatCompletion(request) {
       const last = [...request.messages].reverse().find((m) => m.role === "user")?.content ?? "";
       // A decision call gets a valid answer (the first label, false, the range's low end), so the whole flow can be tried.

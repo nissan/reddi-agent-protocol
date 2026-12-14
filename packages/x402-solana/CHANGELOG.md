@@ -2,6 +2,13 @@
 
 All notable changes to this package are documented here. Dates are AEST.
 
+## 0.3.0 — 2026-12-14
+
+### Added
+
+- `@redditech/x402-solana/x402-v2` (#1428): RAP's metered escrow over the standard x402 version 2 handshake. `RAP_ESCROW_SCHEME` (`rap-escrow`), CAIP-2 ids (`solanaCaip2`, `caip2ForNetwork`, `networkForCaip2`), the `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` envelopes (`rapEscrowRequirements`, `encodePaymentRequired`, `decodePaymentRequired`, `encodePaymentResponse`, `decodePaymentResponse`), `readRapEscrowPayment` for a provider reading `PAYMENT-SIGNATURE`, and `rapEscrowScheme`, a scheme for the standard x402 client (`@x402/core`, `@x402/fetch`) that checks an offer, locks the maximum in a metered escrow and returns the lock with the payer's signature. The scheme pins the escrow program, checks the network against its own connection, takes a required limit a call (`maxLockBaseUnits`) and names RAP's US dollar tokens to the client's own spend cap (`findDefaultAsset`). The lock, the payer signature, the settle and the receipt are the ones RAP already uses.
+- `sessionSignatureHeaderValue` takes `bodyHash` in place of `body`, for a signer that holds only the SHA-256 of the request. The standard client shows a scheme the offer and never the request body, so in the version 2 path the provider names the hash of the body it was sent and the buyer signs that; the provider still checks the signature against the body of the paid call.
+
 ## 0.2.2 — 2026-11-27
 
 ### Added

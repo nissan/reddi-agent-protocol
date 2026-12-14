@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { checkAdlConformance, parseAdlDocument, providerTermsFromAdl } from "@redditech/agent-protocol/adl";
 import { MemoryNonceReplayStore } from "@redditech/x402-solana";
-import { ADL_PATH, maxPerCall, providerAdl, providerAdlText } from "../src/adl.js";
+import { ADL_PATH, maxPerCall, providerAdl, providerAdlText, standardPaymentRails } from "../src/adl.js";
 import { runCli } from "../src/cli.js";
 import { createProviderHandler, providerMetadata } from "../src/handler.js";
 import { config, fakeChain, provider, USDC } from "./helpers.js";
@@ -86,6 +86,36 @@ test("a media provider that takes Budgets says its unit, its judges and its leas
   const metadata = providerMetadata(c) as { pricing: { outputUnit?: unknown }; budgets?: unknown };
   assert.deepEqual(metadata.pricing.outputUnit, { unit: "second", tokensPerUnit: "1000" });
   assert.deepEqual(metadata.budgets, { acceptedJudges: [judge], minReservation: "0.25" });
+});
+
+test("a provider that takes standard payments says which in its ADL, beside the escrow charge", () => {
+  const all = config({ payments: { exact: { enabled: true }, upto: { enabled: true }, mppCharge: { enabled: true } } });
+  const { text, report } = providerAdlText(all);
+  assert.equal(report.status, "pass", JSON.stringify(report));
+  const parsed = parseAdlDocument(text);
+  assert.ok(parsed.ok);
+  const read = providerTermsFromAdl(parsed.document);
+  assert.ok(read.ok);
+  assert.deepEqual(read.terms.standardPayments?.map((p) => [p.rail, p.refundOfUnusedTokens, p.judge, p.rating]), [["x402-exact", false, false, false], ["x402-upto", true, false, false], ["mpp-charge", false, false, false]]);
+  // The same rails the provider's metadata names.
+  assert.deepEqual(Object.values((providerMetadata(all) as { payments: Record<string, { rail: string }> }).payments).map((p) => p.rail).sort(), standardPaymentRails(all).slice().sort());
+  const one = providerTermsFromAdl(providerAdl(config({ payments: { upto: { enabled: true } } })));
+  assert.ok(one.ok);
+  assert.deepEqual(one.terms.standardPayments?.map((p) => p.rail), ["x402-upto"]);
+  // Off: the document says nothing.
+  const none = providerTermsFromAdl(providerAdl(config()));
+  assert.ok(none.ok && none.terms.standardPayments === undefined);
+  // A decision provider and a media provider state the rails they switched on too.
+  const decider = config({ decision: { answers: ["spam", "not_spam"] }, price: { currency: "USDC", perDecision: "0.0002" }, budgets: { enabled: true }, payments: { exact: { enabled: true } } } as Parameters<typeof config>[0]);
+  const decided = providerAdlText(decider);
+  assert.equal(decided.report.status, "pass", JSON.stringify(decided.report));
+  const readDecider = providerTermsFromAdl(providerAdl(decider));
+  assert.ok(readDecider.ok, JSON.stringify(readDecider));
+  assert.deepEqual(readDecider.terms.standardPayments?.map((p) => p.rail), ["x402-exact"]);
+  const shop = config({ upstream: undefined, price: { currency: "USDC", perImage: "0.015" }, media: { kind: "image", adapter: { type: "mock" } }, payments: { upto: { enabled: true } } } as never);
+  const readShop = providerTermsFromAdl(providerAdl(shop));
+  assert.ok(readShop.ok, JSON.stringify(readShop));
+  assert.deepEqual(readShop.terms.standardPayments?.map((p) => p.rail), ["x402-upto"]);
 });
 
 test("a provider with Budgets off, or no unit, says nothing about them", () => {

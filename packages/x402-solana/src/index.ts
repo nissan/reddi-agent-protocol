@@ -26,3 +26,4 @@ export * from './session';
 export * from './session-auth';
 export * from './direct-auth';
 export * from './pause';
+export * from './x402-v2';

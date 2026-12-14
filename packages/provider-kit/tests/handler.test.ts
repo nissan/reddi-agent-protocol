@@ -32,11 +32,12 @@ const upstreamWithUsage = (prompt: number, completion: number): Upstream & { cal
   return u;
 };
 
-function setup(options: { chain?: FakeChain; upstream?: Upstream; replayStore?: NonceReplayStore; pendingSettles?: MemoryPendingSettleStore; systemPrompt?: string; file?: Partial<ProviderConfigFile>; env?: Record<string, string> } = {}) {
+function setup(options: { heldAnswers?: import("../src/state.js").HeldAnswerStore; chain?: FakeChain; upstream?: Upstream; replayStore?: NonceReplayStore; pendingSettles?: MemoryPendingSettleStore; systemPrompt?: string; file?: Partial<ProviderConfigFile>; env?: Record<string, string> } = {}) {
   const chain = options.chain ?? fakeChain();
   const events: Record<string, unknown>[] = [];
   const handler = createProviderHandler(config({ ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}), ...options.file }, options.env), {
     chain,
+    heldAnswers: options.heldAnswers,
     upstream: options.upstream ?? upstreamWithUsage(120, 333),
     replayStore: options.replayStore ?? new MemoryNonceReplayStore(),
     ...(options.pendingSettles ? { pendingSettles: options.pendingSettles } : {}),
@@ -656,4 +657,52 @@ test("a web-searching provider's quote and least lock count its searches' result
   // The same request to a provider without search has the plain floor.
   const plain = ((await (await setup().call()).json()) as { metered: { minimumLockBaseUnits: string } }).metered;
   assert.equal(plain.minimumLockBaseUnits, "8724");
+});
+
+test("an unretained answer reports uncertain payment and reconciles without new work", async () => {
+  const chain = fakeChain();
+  chain.failSend = chain.statusUnknown = true;
+  const upstream = upstreamWithUsage(120, 333);
+  const { call, events } = setup({ chain, upstream, pendingSettles: new MemoryPendingSettleStore(), heldAnswers: {
+    async hold() { throw new Error("offline"); },
+    async get() { return undefined; },
+    async drop() {},
+    async expire() {},
+  } });
+  const first = await call(BODY, { "x402-payment": paymentHeader() });
+  assert.equal(first.status, 503);
+  const body = await first.json();
+  assert.deepEqual([body.error.code, body.charged, body.settleSignature], ["answer_not_held", "unknown", SETTLE_SIGNATURE]);
+  assert.ok(events.some((e) => e.event === "answer_not_held" && e.alert));
+  chain.failSend = chain.statusUnknown = false;
+  chain.landed.add(SETTLE_SIGNATURE);
+  const retry = await call(BODY, { "x402-payment": paymentHeader() });
+  assert.equal(retry.status, 410);
+  assert.equal(upstream.calls, 1);
+  assert.equal(chain.signed.size, 1);
+});
+
+test("the handler tells the upstream which lock pays, and a provider's own refusal reaches the buyer with the lock given back", async () => {
+  const seen: unknown[] = [];
+  const telling: Upstream = { async createChatCompletion(request) { seen.push(request.caller); return { id: "c1", choices: [{ message: { role: "assistant", content: "hello" } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }; } };
+  const served = setup({ upstream: telling });
+  assert.equal((await served.call(BODY, { "x402-payment": paymentHeader() })).status, 200);
+  assert.deepEqual(seen, [{ payment: "lock", account: escrowAddress().toBase58(), createdSlot: (CURRENT_SLOT - 10n).toString(), payer: buyer.toBase58() }]);
+
+  const { UpstreamRefusal } = await import("../src/upstream.js");
+  const refusing: Upstream = { createChatCompletion: async () => { throw new UpstreamRefusal(429, "too_many_jobs", "This payer already has 2 jobs waiting.", 7); } };
+  const { call, chain, events } = setup({ upstream: refusing, file: { capacity: { cooldownSeconds: 60 } } });
+  const response = await call(BODY, { "x402-payment": paymentHeader() });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("retry-after"), "7");
+  const body = (await response.json()) as { error: { code: string; message: string }; charged: boolean; refundSignature: string };
+  assert.equal(body.error.code, "too_many_jobs");
+  assert.equal(body.error.message, "This payer already has 2 jobs waiting. Nothing was charged and your lock was refunded in full.");
+  assert.equal(body.charged, false);
+  assert.equal(body.refundSignature, "decline-1");
+  assert.equal(chain.sent.length, 1);
+  assert.equal(events.some((e) => e.event === "upstream_failed"), false);
+  // Its 429 is the provider's own word, not the model's rate limit: the provider does not cool down.
+  const health = (await (await served.handler(new Request("http://localhost:8787/healthz"))).json()) as { available: boolean };
+  assert.equal(health.available, true);
 });

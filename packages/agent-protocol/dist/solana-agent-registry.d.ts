@@ -10,6 +10,10 @@
  * the ADL's `payTo` AND the ADL names that asset, so a look-alike registration
  * by anyone else never links to a RAP listing.
  *
+ * A provider can be listed in more than one registry (`SOLANA_AGENT_REGISTRIES`):
+ * the one file lists every registration, and the link is checked registry by
+ * registry.
+ *
  * Pure functions over local documents: no RPC, no signing, no network. RAP's
  * own on-chain registry stays the source of truth, and nothing here reads a
  * registry score into RAP trust or routing.
@@ -28,6 +32,10 @@ export declare const AGENT_REGISTRATION_SERVICES: Readonly<{
     provider: "RAP-provider";
     /** The wallet that is paid, as a CAIP-10 account. */
     wallet: "agentWallet";
+    /** The provider's A2A agent card, when its ADL names one. */
+    a2a: "A2A";
+    /** The provider's MCP endpoint, when its ADL names one. */
+    mcp: "MCP";
 }>;
 /**
  * The registry program per network, as `8004-solana` 0.8.5 ships it, and the
@@ -37,6 +45,30 @@ export declare const SOLANA_AGENT_REGISTRY: Readonly<Record<AdlNetwork, {
     chain: string;
     program: string;
 }>>;
+/**
+ * The agent registries on Solana a RAP provider can be listed in. Both read
+ * the same registration-v1 file and name an agent by its Metaplex Core asset.
+ * `8004-solana` is what solana.com/agent-registry shows; `metaplex` is the
+ * Metaplex Agent Registry (MIP-014, repo metaplex-foundation/mpl-agent), whose
+ * identity program has one address on mainnet and devnet. They are listings
+ * only: RAP's own registry stays the source of truth, and a provider can drop
+ * or add one without touching the other.
+ */
+export declare const SOLANA_AGENT_REGISTRIES: Readonly<{
+    "8004-solana": Readonly<{
+        label: "Solana Agent Registry";
+        programs: Readonly<Record<AdlNetwork, string>>;
+    }>;
+    metaplex: Readonly<{
+        label: "Metaplex Agent Registry";
+        programs: Readonly<Record<AdlNetwork, string>>;
+    }>;
+}>;
+export type SolanaAgentRegistryName = keyof typeof SOLANA_AGENT_REGISTRIES;
+/** The registry the functions here mean when none is named: the one #1353 shipped with. */
+export declare const DEFAULT_SOLANA_AGENT_REGISTRY: SolanaAgentRegistryName;
+/** The order registries appear in a registration file. */
+export declare const SOLANA_AGENT_REGISTRY_NAMES: readonly SolanaAgentRegistryName[];
 /** One entry of an ERC-8004 `registrations` list. On Solana the agent id is the asset address. */
 export interface AgentRegistration {
     agentId: string;
@@ -60,15 +92,39 @@ export interface AgentRegistrationFile {
     registrations?: AgentRegistration[];
     supportedTrust: string[];
 }
-/** The registry id for a network: `solana:<genesis>:<program>`. */
-export declare function agentRegistryId(network: AdlNetwork): string;
+/** The registry id for a network: `solana:<genesis>:<program>`. Without a name it is the 8004-solana registry. */
+export declare function agentRegistryId(network: AdlNetwork, registry?: SolanaAgentRegistryName): string;
+/** Which known registry an `agentRegistry` id names, on either network; undefined for an id this package does not know. */
+export declare function agentRegistryName(agentRegistry: string): SolanaAgentRegistryName | undefined;
+/**
+ * Registrations in the order a file lists them: known registries first, in
+ * `SOLANA_AGENT_REGISTRY_NAMES` order, then any other. Entries of one registry
+ * keep the order the ADL gave them, so an ADL that names one registry reads
+ * exactly as before.
+ */
+export declare function sortAgentRegistrations(registrations: readonly AgentRegistration[]): AgentRegistration[];
 /** The registry entries an ADL names under `extensions.identity.registrations`; malformed entries are left out. */
 export declare function adlAgentRegistrations(doc: AdlDocument): AgentRegistration[];
 /**
- * A copy of the ADL that names `asset` on the network's registry. The input is
- * not changed. Naming an asset that is already listed changes nothing.
+ * A copy of the ADL that names `asset` on the network's registry (8004-solana
+ * unless `registry` names another). The input is not changed. Naming an asset
+ * that is already listed changes nothing, and entries for other registries stay.
  */
-export declare function withAdlAgentRegistration(doc: AdlDocument, network: AdlNetwork, asset: string): AdlDocument;
+export declare function withAdlAgentRegistration(doc: AdlDocument, network: AdlNetwork, asset: string, registry?: SolanaAgentRegistryName): AdlDocument;
+export interface AdlAgentService {
+    /** An https URL. */
+    endpoint: string;
+    /** The protocol version the provider states, when it states one. */
+    version?: string;
+}
+/**
+ * The A2A agent card an ADL names under `extensions.identity.a2a`
+ * (`{ agentCard, version? }`), or undefined. Only an https URL counts; nothing
+ * is guessed from the provider's address.
+ */
+export declare function adlA2aAgentCard(doc: AdlDocument): AdlAgentService | undefined;
+/** The MCP endpoint an ADL names under `extensions.identity.mcp` (`{ endpoint, version? }`), or undefined. */
+export declare function adlMcpEndpoint(doc: AdlDocument): AdlAgentService | undefined;
 export interface AgentRegistrationFileOptions {
     /** Where the ADL is served, normally `<publicUrl>/.well-known/adl.yaml`. */
     adlUrl: string;
@@ -96,6 +152,8 @@ export interface AgentRegistryRecord {
     asset: string;
     /** The network the record was read on. */
     network: AdlNetwork;
+    /** The registry the record was read from. 8004-solana when left out. */
+    registry?: SolanaAgentRegistryName;
     /** The record's agent wallet; null or undefined when none is set. */
     agentWallet?: string | null;
 }
@@ -110,3 +168,18 @@ export interface AgentRegistryLink {
  * registry, and the record's agent wallet is the ADL's `payTo`.
  */
 export declare function checkAgentRegistryLink(doc: AdlDocument, record: AgentRegistryRecord): AgentRegistryLink;
+export interface AgentRegistryLinkReport extends AgentRegistryLink {
+    /** The registry this line is about; undefined for an ADL entry on a registry this package does not know. */
+    registry?: SolanaAgentRegistryName;
+    /** The entry's `agentRegistry` id. */
+    agentRegistry: string;
+    asset: string;
+}
+/**
+ * The link, registry by registry: one line for each registration the ADL
+ * names and for each record given, in file order. Each line stands alone, so
+ * a registry whose side is wrong reads "not linked" while the others still
+ * read linked. An ADL entry with no record given is not linked: nobody read
+ * the registry for it.
+ */
+export declare function checkAgentRegistryLinks(doc: AdlDocument, records: readonly AgentRegistryRecord[]): AgentRegistryLinkReport[];

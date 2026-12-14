@@ -70,7 +70,15 @@ export function createBusyProbe(config: BusyCheckConfig, options: { fetchImpl?: 
       }
       const response = await fetchImpl(`${ollamaRoot(config.baseUrl)}/api/ps`, { method: "GET", signal: AbortSignal.timeout(config.timeoutMs) });
       if (!response.ok) return { busy: true, detail: `Ollama's /api/ps answered ${response.status}` };
-      return ollamaVerdict(loadedOllamaModels(await response.json()), config.model);
+      const body = await response.json() as { models?: unknown };
+      if (!Array.isArray(body?.models) || !body.models.every((entry) => {
+        const size = entry?.size_vram;
+        if (size === 0) return true;
+        if (size !== undefined && (!Number.isFinite(size) || size < 0)) return false;
+        const name = entry?.name ?? entry?.model;
+        return typeof name === "string" && name.trim().length > 0;
+      })) return { busy: true, detail: "Ollama returned unreadable GPU status" };
+      return ollamaVerdict(loadedOllamaModels(body), config.model);
     } catch {
       return { busy: true, detail: "the busy check did not answer in time" };
     }
