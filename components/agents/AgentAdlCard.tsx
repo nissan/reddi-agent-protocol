@@ -4,6 +4,7 @@ import { useEffect, useState } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import { allowedAnswers, timesThousand } from "@/lib/listings/decision-terms"
+import { meteredSettlement } from "@/lib/listings/media-terms"
 import { standardPaymentLabels, standardPaymentSummary } from "@/lib/listings/standard-payments"
 
 type AdlIntent = {
@@ -129,10 +130,13 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
               </>
             ) : (
               <>
-                <div>
-                  <dt className="text-xs uppercase tracking-wider text-gray-500">Price per million tokens</dt>
-                  <dd className="mt-1 text-white">{price.inputPerMillion} in / {price.outputPerMillion} out {symbol}</dd>
-                </div>
+                {/* A media provider's price is its unit price above; its token price is only how the kit counts units. */}
+                {media ? null : (
+                  <div>
+                    <dt className="text-xs uppercase tracking-wider text-gray-500">Price per million tokens</dt>
+                    <dd className="mt-1 text-white">{price.inputPerMillion} in / {price.outputPerMillion} out {symbol}</dd>
+                  </div>
+                )}
                 <div>
                   <dt className="text-xs uppercase tracking-wider text-gray-500">Most one call can cost</dt>
                   <dd className="mt-1 text-white">{price.maxPerCall} {symbol}</dd>
@@ -148,7 +152,7 @@ export function AgentAdlCard({ wallet }: { wallet: string }) {
         ) : null}
         <div>
           <dt className="text-xs uppercase tracking-wider text-gray-500">Settlement</dt>
-          <dd className="mt-1 text-white">{decision ? `${standard.length > 0 ? "From a Budget" : "From a Budget only"}: one price for each valid answer, nothing for an answer that does not fit` : intent?.settlement === "metered-escrow" ? "RAP escrow, metered: pay for the tokens used" : intent?.settlement === "escrow" ? "RAP escrow" : intent?.settlement ?? ""}</dd>
+          <dd className="mt-1 text-white">{decision ? `${standard.length > 0 ? "From a Budget" : "From a Budget only"}: one price for each valid answer, nothing for an answer that does not fit` : intent?.settlement === "metered-escrow" ? meteredSettlement(media ? unit?.unit : undefined) : intent?.settlement === "escrow" ? "RAP escrow" : intent?.settlement ?? ""}</dd>
         </div>
         {judges ? (
           <div data-testid="agent-adl-budgets">
