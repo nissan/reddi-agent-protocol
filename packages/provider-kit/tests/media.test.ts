@@ -756,3 +756,33 @@ test("a provider is a media provider or a decision provider, never both", () => 
   assert.equal(parsed.ok, false);
   assert.match(parsed.ok ? "" : parsed.errors.join("\n"), /sells media jobs or decisions, not both/);
 });
+
+/** The mock one-second clip with its movie header set to `units` at `timescale` (49 frames at 16 fps = 49000 / 16000). */
+async function clipOfLength(units: number, timescale: number): Promise<Uint8Array> {
+  const [clip] = await createMockMediaAdapter().run({ kind: "video", prompt: "x", seconds: 1 }, { signal: new AbortController().signal } as never);
+  const bytes = new Uint8Array(clip!);
+  const at = Buffer.from(bytes).indexOf("mvhd") + 4;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  view.setUint32(at + 12, timescale);
+  view.setUint32(at + 16, units);
+  return bytes;
+}
+
+test("a video provider that knows its fps sells a full-length clip one frame long, billed no more than the job's worst case", async () => {
+  const wan = await clipOfLength(49_000, 16_000);
+  assert.equal(mp4Seconds(wan), 3.0625);
+  const rgpu = { type: "rgpu", baseUrl: "http://127.0.0.1:8777", model: "wan22-t2v-14b", fps: 16 };
+  const { desk } = deskFor("video", { media: { adapter: rgpu, limits: { maxSeconds: 3 } }, adapter: { run: async () => [wan] } });
+  const ran = await send(desk, { action: "run", job: { prompt: "a boat", seconds: 3 } }, BUDGET_A, 3_060);
+  assert.equal(ran.tokens, 3_060);
+  assert.equal(ran.content.files[0].seconds, 3.063);
+
+  // Two frames over is still over.
+  const twoOver = await clipOfLength(50_000, 16_000);
+  const strict = deskFor("video", { media: { adapter: rgpu, limits: { maxSeconds: 3 } }, adapter: { run: async () => [twoOver] } });
+  assert.match((await refusal(send(strict.desk, { action: "run", job: { prompt: "a boat", seconds: 3 } }, BUDGET_A, 3_060))).message, /runs 3\.1 seconds, over this provider's limit of 3/);
+
+  // An adapter that names no fps keeps the 2% padding only.
+  const plain = deskFor("video", { media: { limits: { maxSeconds: 3 } }, adapter: { run: async () => [wan] } });
+  assert.match((await refusal(send(plain.desk, { action: "run", job: { prompt: "a boat", seconds: 3 } }, BUDGET_A, 3_060))).message, /over this provider's limit of 3/);
+});

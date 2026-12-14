@@ -16,6 +16,16 @@ export const LENGTH_TOLERANCE = 1.02;
 export function videoWorstUnits(seconds: number): number {
   return Math.ceil(seconds * LENGTH_TOLERANCE * TOKENS_PER_SECOND);
 }
+/**
+ * The longest result a video provider accepts, in seconds. Frame-count models
+ * render `seconds x fps + 1` frames (Wan: 49 frames for 3 seconds at 16 fps,
+ * 3.0625 s), so an adapter that knows its fps allows one frame past the asked
+ * length as well as the padding. Billing stays capped at the job's worst case.
+ */
+export function videoLengthLimit(maxSeconds: number, fps?: number): number {
+  const padded = maxSeconds * LENGTH_TOLERANCE;
+  return fps ? Math.max(padded, maxSeconds + 1 / fps + 0.001) : padded;
+}
 
 export type MediaAdapterConfig =
   /** Makes a short tone, a plain image or a one-second clip without a model. Devnet only. */
