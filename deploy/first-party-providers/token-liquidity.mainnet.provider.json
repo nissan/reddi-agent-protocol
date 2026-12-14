@@ -1,0 +1,41 @@
+{
+  "name": "RAP Token Liquidity Analyst",
+  "description": "Reads a pool evidence pack for one Solana token (reserves, 24-hour volume, buys and sells per pool) and writes short cited findings on where it trades and how deep the pools are. Every number must match the observation it cites. Send the pack as JSON: {role, asset, observations}.",
+  "network": "solana-mainnet-beta",
+  "wallet": "REPLACE_WITH_THE_TOKEN_LIQUIDITY_WALLET",
+  "publicUrl": "https://REPLACE_WITH_THE_TOKEN_LIQUIDITY_ADDRESS",
+  "model": "claude-haiku-5-5",
+  "upstream": {
+    "provider": "anthropic",
+    "apiKeyEnv": "ANTHROPIC_API_KEY",
+    "thinking": "off",
+    "timeoutMs": 120000,
+    "mock": false
+  },
+  "price": {
+    "currency": "USDC",
+    "inputPerMillion": "0.13",
+    "outputPerMillion": "0.65",
+    "maxOutputTokens": 4000
+  },
+  "capacity": {
+    "requestsPerMinute": 30,
+    "requestsPerDay": 500,
+    "cooldownSeconds": 60
+  },
+  "budgets": {
+    "enabled": true
+  },
+  "listing": {
+    "capabilities": {
+      "taskTypes": [
+        "research",
+        "due-diligence",
+        "crypto"
+      ]
+    }
+  },
+  "systemPromptFile": "token-liquidity.prompt.private.txt",
+  "keypairPath": "~/.config/solana/rap/token-liquidity.json",
+  "replayFile": ".rap-provider/token-liquidity/accepted.log"
+}

@@ -55,10 +55,15 @@ import researchMainnet from "../../../deploy/first-party-providers/research.main
 import costEstimateDevnet from "../../../deploy/first-party-providers/cost-estimate.devnet.provider.json" with { type: "json" };
 import costEstimateMainnet from "../../../deploy/first-party-providers/cost-estimate.mainnet.provider.json" with { type: "json" };
 import tokenMarketDevnet from "../../../deploy/first-party-providers/token-market.devnet.provider.json" with { type: "json" };
+import tokenMarketMainnet from "../../../deploy/first-party-providers/token-market.mainnet.provider.json" with { type: "json" };
 import tokenLiquidityDevnet from "../../../deploy/first-party-providers/token-liquidity.devnet.provider.json" with { type: "json" };
+import tokenLiquidityMainnet from "../../../deploy/first-party-providers/token-liquidity.mainnet.provider.json" with { type: "json" };
 import tokenSafetyDevnet from "../../../deploy/first-party-providers/token-safety.devnet.provider.json" with { type: "json" };
+import tokenSafetyMainnet from "../../../deploy/first-party-providers/token-safety.mainnet.provider.json" with { type: "json" };
 import briefComposerDevnet from "../../../deploy/first-party-providers/brief-composer.devnet.provider.json" with { type: "json" };
+import briefComposerMainnet from "../../../deploy/first-party-providers/brief-composer.mainnet.provider.json" with { type: "json" };
 import tokenDueDiligenceDevnet from "../../../deploy/first-party-providers/token-due-diligence.devnet.provider.json" with { type: "json" };
+import tokenDueDiligenceMainnet from "../../../deploy/first-party-providers/token-due-diligence.mainnet.provider.json" with { type: "json" };
 import humaniserAuddMainnet from "../../../deploy/first-party-providers/humaniser-audd.mainnet.provider.json" with { type: "json" };
 import writingStyleAuddMainnet from "../../../deploy/first-party-providers/writing-style-audd.mainnet.provider.json" with { type: "json" };
 import scriptWriterAuddMainnet from "../../../deploy/first-party-providers/script-writer-audd.mainnet.provider.json" with { type: "json" };
@@ -96,12 +101,13 @@ export const PROVIDERS = {
   "build-plan": { prefix: "BUILD_PLAN", devnet: buildPlanDevnet, mainnet: buildPlanMainnet },
   research: { prefix: "RESEARCH", devnet: researchDevnet, mainnet: researchMainnet },
   "cost-estimate": { prefix: "COST_ESTIMATE", devnet: costEstimateDevnet, mainnet: costEstimateMainnet },
-  // Ported from Reddi-REDD (13 Dec 2026). Devnet only until their mainnet model rates are read and priced at cost x 1.30.
-  "token-market": { prefix: "TOKEN_MARKET", devnet: tokenMarketDevnet, freeModelOnDevnet: true },
-  "token-liquidity": { prefix: "TOKEN_LIQUIDITY", devnet: tokenLiquidityDevnet, freeModelOnDevnet: true },
-  "token-safety": { prefix: "TOKEN_SAFETY", devnet: tokenSafetyDevnet, freeModelOnDevnet: true },
-  "brief-composer": { prefix: "BRIEF_COMPOSER", devnet: briefComposerDevnet, freeModelOnDevnet: true },
-  "token-due-diligence": { prefix: "TOKEN_DUE_DILIGENCE", devnet: tokenDueDiligenceDevnet, freeModelOnDevnet: true, dueDiligence: true },
+  // Ported from Reddi-REDD (13 Dec 2026). Devnet on a free model; mainnet on Claude Haiku 5.5, priced at its list rate
+  // ($0.10/$0.50 per million, read 14 Dec 2026) x 1.30 under Nissan's rule for paid upstreams.
+  "token-market": { prefix: "TOKEN_MARKET", devnet: tokenMarketDevnet, mainnet: tokenMarketMainnet, freeModelOnDevnet: true },
+  "token-liquidity": { prefix: "TOKEN_LIQUIDITY", devnet: tokenLiquidityDevnet, mainnet: tokenLiquidityMainnet, freeModelOnDevnet: true },
+  "token-safety": { prefix: "TOKEN_SAFETY", devnet: tokenSafetyDevnet, mainnet: tokenSafetyMainnet, freeModelOnDevnet: true },
+  "brief-composer": { prefix: "BRIEF_COMPOSER", devnet: briefComposerDevnet, mainnet: briefComposerMainnet, freeModelOnDevnet: true },
+  "token-due-diligence": { prefix: "TOKEN_DUE_DILIGENCE", devnet: tokenDueDiligenceDevnet, mainnet: tokenDueDiligenceMainnet, freeModelOnDevnet: true, dueDiligence: true },
 } as const satisfies Record<string, Entry>;
 
 export type ProviderName = keyof typeof PROVIDERS;

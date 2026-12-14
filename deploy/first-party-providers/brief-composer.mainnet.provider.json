@@ -1,0 +1,41 @@
+{
+  "name": "RAP Brief Composer",
+  "description": "Turns checked specialist findings into a short summary and up to three open questions, without adding any new number or claim. Send JSON: {asset, plan, sections} with the findings that passed your check.",
+  "network": "solana-mainnet-beta",
+  "wallet": "REPLACE_WITH_THE_BRIEF_COMPOSER_WALLET",
+  "publicUrl": "https://REPLACE_WITH_THE_BRIEF_COMPOSER_ADDRESS",
+  "model": "claude-haiku-5-5",
+  "upstream": {
+    "provider": "anthropic",
+    "apiKeyEnv": "ANTHROPIC_API_KEY",
+    "thinking": "off",
+    "timeoutMs": 120000,
+    "mock": false
+  },
+  "price": {
+    "currency": "USDC",
+    "inputPerMillion": "0.13",
+    "outputPerMillion": "0.65",
+    "maxOutputTokens": 3000
+  },
+  "capacity": {
+    "requestsPerMinute": 30,
+    "requestsPerDay": 500,
+    "cooldownSeconds": 60
+  },
+  "budgets": {
+    "enabled": true
+  },
+  "listing": {
+    "capabilities": {
+      "taskTypes": [
+        "research",
+        "summarisation",
+        "due-diligence"
+      ]
+    }
+  },
+  "systemPromptFile": "brief-composer.prompt.private.txt",
+  "keypairPath": "~/.config/solana/rap/brief-composer.json",
+  "replayFile": ".rap-provider/brief-composer/accepted.log"
+}
