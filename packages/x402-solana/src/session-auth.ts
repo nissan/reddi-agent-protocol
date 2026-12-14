@@ -112,8 +112,9 @@ export async function sessionDelegationHeaderValue(d: SessionDelegation, signWit
 }
 
 /** Buyer side: the signature header value for one request, signed by the session key. */
-export async function sessionSignatureHeaderValue(input: { genesisHash: string; action: SessionAction; escrow: string; sequence: number; body?: Uint8Array | string }, signWithSessionKey: Signer): Promise<string> {
-  const message = sessionRequestMessage({ genesisHash: input.genesisHash, action: input.action, escrow: input.escrow, sequence: input.sequence, bodyHash: sessionBodyHash(input.body) });
+export async function sessionSignatureHeaderValue(input: { genesisHash: string; action: SessionAction; escrow: string; sequence: number; body?: Uint8Array | string; /** In place of `body`, when the signer holds only the body's SHA-256 (64 lowercase hex characters). */ bodyHash?: string }, signWithSessionKey: Signer): Promise<string> {
+  if (input.bodyHash !== undefined && (input.body !== undefined || !/^[0-9a-f]{64}$/.test(input.bodyHash))) throw new Error('bodyHash must be 64 lowercase hex characters, given without body');
+  const message = sessionRequestMessage({ genesisHash: input.genesisHash, action: input.action, escrow: input.escrow, sequence: input.sequence, bodyHash: input.bodyHash ?? sessionBodyHash(input.body) });
   return Buffer.from(await signWithSessionKey(new TextEncoder().encode(message))).toString('base64');
 }
 

@@ -429,6 +429,55 @@ export type AdlBudgetTerms = { acceptedJudges: string[]; minReservation?: string
  */
 export type AdlDecisionTerms = { answerSchema: Record<string, unknown>; latencyBudget?: string };
 
+/**
+ * Standard ways to pay a provider beside RAP escrow: the x402 `exact` and
+ * `upto` schemes and the MPP `charge` intent. They are direct payments, so
+ * none of them has a judge or a rating; only `upto` returns what a call did
+ * not use. A document states them under `extensions.identity.standardPayments`
+ * and never as a charge intent: the charge intent is RAP escrow.
+ */
+export const ADL_STANDARD_PAYMENT_RAILS = {
+  "x402-exact": { protocol: "x402", scheme: "exact", refundOfUnusedTokens: false },
+  "x402-upto": { protocol: "x402", scheme: "upto", refundOfUnusedTokens: true },
+  "mpp-charge": { protocol: "mpp", scheme: "charge", refundOfUnusedTokens: false },
+} as const;
+export type AdlStandardPaymentRail = keyof typeof ADL_STANDARD_PAYMENT_RAILS;
+export type AdlStandardPayment = { rail: AdlStandardPaymentRail; protocol: "x402" | "mpp"; scheme: "exact" | "upto" | "charge"; refundOfUnusedTokens: boolean; judge: false; rating: false };
+
+/** What a document states for one standard rail. */
+export function adlStandardPayment(rail: AdlStandardPaymentRail): AdlStandardPayment {
+  return { rail, ...ADL_STANDARD_PAYMENT_RAILS[rail], judge: false, rating: false };
+}
+
+/**
+ * The standard payments a document states, checked: every entry must be a
+ * known rail stated exactly as `adlStandardPayment` states it, once. A
+ * document that claims a judge, a rating or a refund a rail does not have is
+ * refused, never corrected.
+ */
+export function standardPaymentsFromAdl(doc: AdlDocument): { ok: true; payments: AdlStandardPayment[] } | { ok: false; problems: string[] } {
+  const stated = obj(obj(doc.extensions).identity).standardPayments;
+  if (stated === undefined) return { ok: true, payments: [] };
+  const where = "extensions.identity.standardPayments";
+  if (!Array.isArray(stated) || stated.length > Object.keys(ADL_STANDARD_PAYMENT_RAILS).length) return { ok: false, problems: [`${where} must be a list of at most ${Object.keys(ADL_STANDARD_PAYMENT_RAILS).length} standard payments`] };
+  const problems: string[] = [];
+  const payments: AdlStandardPayment[] = [];
+  stated.forEach((entry, index) => {
+    const rail = isObj(entry) && typeof entry.rail === "string" ? entry.rail : "";
+    if (!Object.hasOwn(ADL_STANDARD_PAYMENT_RAILS, rail)) {
+      problems.push(`${where}[${index}].rail is not a standard payment this protocol knows`);
+      return;
+    }
+    const expected = adlStandardPayment(rail as AdlStandardPaymentRail);
+    const given = entry as Obj;
+    const keys = Object.keys(expected) as (keyof AdlStandardPayment)[];
+    if (Object.keys(given).length !== keys.length || keys.some((key) => given[key] !== expected[key])) problems.push(`${where}[${index}] must state ${rail} as it is: ${JSON.stringify(expected)}`);
+    else if (payments.some((p) => p.rail === rail)) problems.push(`${where}[${index}] states ${rail} twice`);
+    else payments.push(expected);
+  });
+  return problems.length > 0 ? { ok: false, problems } : { ok: true, payments };
+}
+
 /** The id of the output check a decision provider's ADL carries. */
 export const ADL_DECISION_GATE_ID = "decision-answer-shape";
 
@@ -472,6 +521,8 @@ export interface ProviderAdlInput {
   budget?: AdlBudgetTerms;
   /** For a provider priced per decision: the shape of its answers. Needs `price.outputUnit.unit: "decision"`. */
   decision?: AdlDecisionTerms;
+  /** Standard payments the provider also takes, beside RAP escrow. Left out or empty: none. */
+  standardPayments?: readonly AdlStandardPaymentRail[];
 }
 
 const INTENT_ID = "charge-inference";
@@ -630,7 +681,13 @@ export function buildProviderAdl(input: ProviderAdlInput): AdlDocument {
       },
       receipts: { required: true, refs: [{ id: RECEIPT_ID, intentRef: INTENT_ID, format: ADL_V03_RECEIPT_FORMAT, evidenceRef: RECEIPT_EVIDENCE, policyRefs: [POLICY_ID] }] },
       reputation: { emitSignals: ["taskCompleted", "receiptVerified"], basis: ["receipt", "policy"], evidenceRefs: [RECEIPT_EVIDENCE] },
-      identity: { wallet: input.payTo, ...(input.model ? { declaredModel: input.model } : {}), ...(input.endpointUrl ? { endpoint: input.endpointUrl } : {}) },
+      identity: {
+        wallet: input.payTo,
+        ...(input.model ? { declaredModel: input.model } : {}),
+        ...(input.endpointUrl ? { endpoint: input.endpointUrl } : {}),
+        // Beside the charge intent, never as one: these calls are not RAP escrow.
+        ...(input.standardPayments && input.standardPayments.length > 0 ? { standardPayments: [...new Set(input.standardPayments)].map((rail) => adlStandardPayment(rail)) } : {}),
+      },
     },
   };
 }
@@ -653,6 +710,8 @@ export interface ProviderAdlTerms {
   budget?: AdlBudgetTerms;
   /** For a provider priced per decision that states its answers: the schema every paid answer meets. */
   decision?: AdlDecisionTerms;
+  /** `extensions.identity.standardPayments`: standard payments the provider takes beside RAP escrow. */
+  standardPayments?: AdlStandardPayment[];
 }
 
 /** The answer schema and latency a decision provider's document states, when its price is per decision. */
@@ -690,6 +749,8 @@ export function providerTermsFromAdl(doc: AdlDocument): { ok: true; terms: Provi
   const metadata = obj(doc.metadata);
   const identity = obj(obj(doc.extensions).identity);
   const decision = decisionTermsOf(doc, listed);
+  const standard = standardPaymentsFromAdl(doc);
+  if (!standard.ok) return { ok: false, problems: standard.problems, report };
   return {
     ok: true,
     report,
@@ -706,6 +767,7 @@ export function providerTermsFromAdl(doc: AdlDocument): { ok: true; terms: Provi
       price: listed,
       ...(isObj(intent.budget) ? { budget: { acceptedJudges: (intent.budget.acceptedJudges as unknown[]).map(String), ...(typeof intent.budget.minReservation === "string" ? { minReservation: intent.budget.minReservation } : {}) } } : {}),
       ...(decision ? { decision } : {}),
+      ...(standard.payments.length > 0 ? { standardPayments: standard.payments } : {}),
     },
   };
 }

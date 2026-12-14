@@ -10,10 +10,11 @@ import { adlPricePerUnit, checkAdlConformance, formatAdlDocument, parseAdlDocume
 import { verifyReddiReceiptV2, type SignedReddiReceiptV2 } from "@redditech/agent-protocol/receipt-v2";
 import { createProviderHandler, PROVIDER_RECEIPT_HEADER, providerMetadata } from "../src/handler.js";
 import { providerAdl } from "../src/adl.js";
+import { upstreamFor } from "../src/server.js";
 import { MemoryBudgetSliceStore } from "../src/budgets.js";
 import { parseProviderConfig, priceSummary } from "../src/config.js";
 import { decisionSchemaProblems, meetsDecisionSchema, parseDecisionConfig, perDecisionToOutputPerMillion, readDecision, type DecisionConfig } from "../src/decision.js";
-import { createMockUpstream, type Upstream, type UpstreamRequest } from "../src/upstream.js";
+import { createMockUpstream, createSystemOneUpstream, UpstreamError, type DecideRequest, type Upstream, type UpstreamRequest } from "../src/upstream.js";
 import { ata, config, configFile, CURRENT_SLOT, fakeChain, paymentHeader, PROGRAM, provider, USDC, type FakeChain } from "./helpers.js";
 
 pinLaunchRateClock();
@@ -260,7 +261,7 @@ test("config: a decision provider needs a price per decision and Budgets, and no
     return parsed.ok ? [] : parsed.errors;
   };
   assert.deepEqual(errors({}), []);
-  assert.ok(errors({ budgets: { enabled: false } }).some((e) => e.startsWith("budgets.enabled: a decision provider is paid from Budgets only")));
+  assert.ok(errors({ budgets: { enabled: false } }).some((e) => e.startsWith("budgets.enabled: a decision provider takes no lock and is paid from Budgets first")));
   assert.ok(errors({ budgets: undefined }).some((e) => e.startsWith("budgets.enabled:")));
   assert.ok(errors({ price: { currency: "USDC" } }).some((e) => e.startsWith("price.perDecision:")));
   assert.ok(errors({ price: { currency: "USDC", perDecision: "0" } }).some((e) => e.startsWith("price.perDecision:")));
@@ -325,4 +326,183 @@ test("reading an answer: only the declared shape counts", () => {
   assert.equal(meetsDecisionSchema({ type: "array", items: { type: "integer" }, maxItems: 2 }, [1, 2]), true);
   assert.equal(meetsDecisionSchema({ type: "array", items: { type: "integer" }, maxItems: 2 }, [1, 2.5]), false);
   assert.deepEqual(decisionSchemaProblems({ type: "object", properties: { a: { $ref: "#/x" } } }).length, 1);
+});
+
+// ---- System One decision models (#1464): a typed question, answered with probabilities ----
+
+const ROUTER_LABELS = ["writing", "code", "research", "image", "voice", "video"];
+const router = {
+  upstream: { provider: "systemone", baseUrl: "http://127.0.0.1:11434/v1", model: "router-model" },
+  decision: { answers: ROUTER_LABELS, question: "Which specialist should take this request?", descriptions: { code: "Writing or fixing software" } },
+};
+const yesNo = (threshold?: number) => ({
+  upstream: { provider: "systemone", baseUrl: "http://127.0.0.1:11434/v1", model: "safety-model" },
+  decision: { answers: "boolean", question: "Is this safe to act on?", ...(threshold === undefined ? {} : { threshold }) },
+});
+/** A System One model that gives the queued answers, and records what it was asked. */
+function systemOneModel(answers: unknown[]) {
+  const asked: DecideRequest[] = [];
+  const upstream: Upstream = {
+    async createChatCompletion() { throw new Error("a System One provider never chats"); },
+    async decide(request) { asked.push(request); const next = answers.shift(); if (next instanceof Error) throw next; return { model: "served-model", answer: next }; },
+  };
+  return { upstream, asked };
+}
+const spread = (winner: string, p: number) => Object.fromEntries(ROUTER_LABELS.map((label) => [label, label === winner ? p : (1 - p) / 5]));
+type Decided = { choices: { message: { content: string } }[]; model: string; reddi: { decision: Record<string, unknown>; metered: { outputTokens: number; budget: { cost: string } } } };
+
+test("RAP-TUT-S1MODEL-S1: a choice over six labels gives one declared label with a probability for each, one decision charged, a receipt that verifies", async () => {
+  const model = systemOneModel([{ type: "choice", choice: "code", probabilities: spread("code", 0.9), confidence: 0.9 }]);
+  const { call, store } = setup({ file: router, upstream: model.upstream });
+  const response = await call(1, JSON.stringify({ input: "fix the failing unit test in my repo" }));
+  assert.equal(response.status, 200, await response.clone().text());
+  const text = await response.clone().text();
+  const served = JSON.parse(text) as Decided;
+  const content = JSON.parse(served.choices[0].message.content) as { answer: string; confidence: number; probabilities: Record<string, number> };
+  assert.equal(content.answer, "code");
+  assert.equal(content.confidence, 0.9);
+  assert.deepEqual(Object.keys(content.probabilities), ROUTER_LABELS);
+  assert.equal(served.reddi.decision.answer, "code");
+  assert.deepEqual(served.reddi.decision.probabilities, content.probabilities);
+  assert.equal(served.reddi.decision.confidence, 0.9);
+  assert.deepEqual([served.reddi.decision.decisions, served.reddi.decision.attempts], [1, 1]);
+  assert.deepEqual([served.reddi.metered.outputTokens, served.reddi.metered.budget.cost], [1000, "0.0002"]);
+  assert.equal((await store.get(budgetKey.toBase58()))?.spent, PRICE.toString());
+  const signed = JSON.parse(Buffer.from(response.headers.get(PROVIDER_RECEIPT_HEADER)!, "base64url").toString("utf8")) as SignedReddiReceiptV2;
+  assert.equal(verifyReddiReceiptV2(signed, { providerId: provider.publicKey.toBase58(), budget: { address: budgetKey.toBase58() } }).ok, true);
+  assert.equal((signed.receipt as unknown as { responseHash: string }).responseHash, createHash("sha256").update(text).digest("hex"));
+  // The model was asked once: the buyer's input as the state, the provider's question, each label with what it means.
+  assert.equal(model.asked.length, 1);
+  assert.equal(model.asked[0].model, "router-model");
+  assert.equal(model.asked[0].state, "fix the failing unit test in my repo");
+  assert.deepEqual(model.asked[0].question, { type: "choice", instructions: "Which specialist should take this request?", criteria: { writing: "writing", code: "Writing or fixing software", research: "research", image: "image", voice: "voice", video: "video" } });
+  // The paid answer meets the schema the ADL states.
+  assert.equal(meetsDecisionSchema(setup({ file: router, upstream: model.upstream }).cfg.decision!.answerSchema, content), true);
+});
+
+test("RAP-TUT-S1MODEL-S2: a yes or no follows the provider's threshold, and the raw probability is returned", async () => {
+  const strict = systemOneModel([{ type: "noul", noul: 0.65 }, { type: "noul", noul: 0.8 }]);
+  const { call } = setup({ file: yesNo(0.8), upstream: strict.upstream });
+  const below = (await (await call(1, JSON.stringify({ input: "send the weekly report" }))).json()) as Decided;
+  assert.equal(below.choices[0].message.content, '{"answer":false,"probability":0.65}');
+  assert.deepEqual([below.reddi.decision.answer, below.reddi.decision.probability, below.reddi.decision.threshold], [false, 0.65, 0.8]);
+  const at = (await (await call(2, JSON.stringify({ input: "send the weekly report" }))).json()) as Decided;
+  assert.deepEqual([at.reddi.decision.answer, at.reddi.decision.probability], [true, 0.8]);
+  assert.deepEqual(strict.asked[0].question, { type: "noul", instructions: "Is this safe to act on?", criteria: { false: "No", true: "Yes" } });
+  // Without a threshold the answer is true from 0.5.
+  const plain = systemOneModel([{ type: "noul", noul: 0.65 }]);
+  const served = (await (await setup({ file: yesNo(), upstream: plain.upstream }).call(1, JSON.stringify({ input: "x" }))).json()) as Decided;
+  assert.deepEqual([served.reddi.decision.answer, served.reddi.decision.threshold], [true, 0.5]);
+});
+
+test("RAP-TUT-S1MODEL-S3: a model that is down, or answers out of shape, fails with a clear code and charges nothing", async () => {
+  const malformed: unknown[] = [
+    undefined,
+    "code",
+    { type: "choice", choice: "poetry", probabilities: spread("code", 0.9) },
+    { type: "choice", choice: "code" },
+    { type: "choice", choice: "code", probabilities: { ...spread("code", 0.9), video: 1.2 } },
+    { type: "choice", choice: "code", probabilities: { code: 0.9 } },
+    { type: "choice", choice: "code", probabilities: spread("code", 0.9), confidence: "high" },
+    { type: "noul", noul: 0.4 },
+  ];
+  const model = systemOneModel([...malformed, new UpstreamError("the model could not be reached")]);
+  const { call, store } = setup({ file: router, upstream: model.upstream });
+  for (let n = 0; n < malformed.length; n++) {
+    const response = await call(1, JSON.stringify({ input: "hello" }));
+    const body = (await response.json()) as Refused;
+    assert.deepEqual([response.status, body.error.code, body.charged], [502, "decision_invalid", false], JSON.stringify(malformed[n]));
+    assert.doesNotMatch(body.error.message, /twice/);
+  }
+  // Asked once each: a System One model gives the same answer to the same input.
+  assert.equal(model.asked.length, malformed.length);
+  const down = await call(1, JSON.stringify({ input: "hello" }));
+  const body = (await down.json()) as Refused;
+  assert.deepEqual([down.status, body.error.code, body.charged], [502, "model_unavailable", false]);
+  assert.equal((await store.get(budgetKey.toBase58()))?.spent ?? "0", "0");
+  // A yes or no out of range is refused the same way.
+  const odd = systemOneModel([{ type: "noul", noul: 1.5 }, { type: "noul" }, { type: "choice", choice: "true", probabilities: {} }]);
+  const safety = setup({ file: yesNo(), upstream: odd.upstream });
+  for (let n = 0; n < 3; n++) assert.equal(((await (await safety.call(1, JSON.stringify({ input: "x" }))).json()) as Refused).error.code, "decision_invalid");
+});
+
+test("RAP-TUT-S1MODEL-S4: the ADL and the public metadata state the question, the labels, the price of a decision and that probabilities are returned", async () => {
+  const { cfg } = setup({ file: router, upstream: systemOneModel([]).upstream });
+  const document = providerAdl(cfg);
+  assert.equal(checkAdlConformance(document, { requestedLevel: 3 }).status, "pass");
+  const parsed = parseAdlDocument(formatAdlDocument(document));
+  assert.ok(parsed.ok);
+  const read = providerTermsFromAdl(parsed.document);
+  assert.ok(read.ok);
+  assert.equal(adlPricePerUnit(read.terms.price), "0.0002");
+  const schema = read.terms.decision!.answerSchema as { required: string[]; properties: { answer: { enum: string[]; description: string }; probabilities: { required: string[]; properties: Record<string, { description: string }> } } };
+  assert.deepEqual(schema.required, ["answer", "confidence", "probabilities"]);
+  assert.deepEqual(schema.properties.answer.enum, ROUTER_LABELS);
+  assert.match(schema.properties.answer.description, /Which specialist should take this request\?/);
+  assert.deepEqual(schema.properties.probabilities.required, ROUTER_LABELS);
+  assert.equal(schema.properties.probabilities.properties.code.description, "Writing or fixing software");
+  const metadata = providerMetadata(cfg) as { decision: { systemOne: Record<string, unknown>; answers: unknown } };
+  assert.deepEqual(metadata.decision.answers, { type: "labels", labels: ROUTER_LABELS });
+  assert.equal(metadata.decision.systemOne.question, "Which specialist should take this request?");
+  assert.match(String(metadata.decision.systemOne.returns), /probability for each label/);
+  // A yes or no states its threshold rule in the ADL's schema and in the metadata.
+  const safety = setup({ file: yesNo(0.8), upstream: systemOneModel([]).upstream }).cfg;
+  const answer = (safety.decision!.answerSchema as { properties: { answer: { description: string } } }).properties.answer;
+  assert.match(answer.description, /true when probability is at or above 0\.8/);
+  assert.equal(checkAdlConformance(providerAdl(safety), { requestedLevel: 3 }).status, "pass");
+  assert.equal(((providerMetadata(safety) as { decision: { systemOne: { threshold: number } } }).decision.systemOne).threshold, 0.8);
+});
+
+test("a System One provider's settings: what is refused, and why", () => {
+  const errorsOf = (overrides: Record<string, unknown>) => { const parsed = parseProviderConfig(configFile({ ...spamCheck, ...overrides } as never), {}); return parsed.ok ? [] : parsed.errors; };
+  const so = router.upstream;
+  assert.deepEqual(errorsOf(router), []);
+  assert.deepEqual(errorsOf(yesNo(1)), []);
+  const parsed = parseProviderConfig(configFile({ ...spamCheck, ...router } as never), {});
+  assert.ok(parsed.ok);
+  assert.equal(parsed.config.upstream.provider, "systemone");
+  assert.equal(typeof upstreamFor(parsed.config).decide, "function", "the server asks the System One route, not the chat route");
+  assert.match(errorsOf({ upstream: so, decision: undefined }).join("\n"), /decision: a System One model/);
+  assert.match(errorsOf({ ...router, systemPrompt: "Be brief." }).join("\n"), /systemPrompt: a System One model takes no system prompt/);
+  assert.match(errorsOf({ upstream: so, decision: { answers: ROUTER_LABELS } }).join("\n"), /decision\.question: say what the model is asked/);
+  assert.match(errorsOf({ upstream: so, decision: { ...router.decision, answers: { min: 0, max: 1 } } }).join("\n"), /a System One model answers with one of a list of labels, or "boolean"/);
+  assert.match(errorsOf({ upstream: so, decision: { ...router.decision, answers: { schema: { type: "object" } } } }).join("\n"), /a System One model answers with/);
+  assert.match(errorsOf({ upstream: so, decision: { ...router.decision, constrained: false } }).join("\n"), /decision\.constrained: not for a System One model/);
+  assert.match(errorsOf({ upstream: so, decision: { ...router.decision, maxModelTokens: 8 } }).join("\n"), /decision\.maxModelTokens: not for a System One model/);
+  assert.match(errorsOf({ upstream: so, decision: { ...router.decision, threshold: 0.7 } }).join("\n"), /decision\.threshold: only for "boolean" answers/);
+  assert.match(errorsOf({ upstream: so, decision: { ...router.decision, descriptions: { poetry: "verse" } } }).join("\n"), /decision\.descriptions\.poetry: not one of this provider's answers/);
+  assert.match(errorsOf({ upstream: so, decision: { ...router.decision, answers: Array.from({ length: 27 }, (_, i) => `label${i}`), descriptions: {} } }).join("\n"), /at most 26 labels/);
+  for (const threshold of [0, 1.01, -1, "0.5"]) assert.match(errorsOf(yesNo(threshold as number)).join("\n"), /decision\.threshold: the probability from which/);
+  assert.match(errorsOf({ ...router, upstream: { ...so, warmUp: { onStart: true } } }).join("\n"), /upstream\.warmUp: only for a chat model/);
+  assert.match(errorsOf({ ...router, upstream: { provider: "systemone", model: "m" } }).join("\n"), /upstream\.baseUrl: must be the base URL of a server with a \/systemone route/);
+  // A chat model's decisions take no question: its instructions are the system prompt.
+  assert.match(errorsOf({ decision: { answers: ["spam", "not_spam"], question: "Is it spam?" } }).join("\n"), /decision\.question: only for a System One model/);
+  // A handler built for a System One provider needs an upstream that can decide.
+  assert.throws(() => setup({ file: router, upstream: { async createChatCompletion() { return {}; } } }), /needs an upstream that can decide/);
+});
+
+test("the System One upstream posts one question to /systemone and hands back that answer; the mock answers in shape", async () => {
+  const sent: { url: string; body: Record<string, unknown>; headers: Record<string, string> }[] = [];
+  const replies: { ok: boolean; status: number; body: unknown }[] = [
+    { ok: true, status: 200, body: { model: "clef-flash:9b", answers: { decision: { type: "noul", noul: 0.959 } }, usage: { input_tokens: 40, output_tokens: 1 } } },
+    { ok: false, status: 404, body: {} },
+    { ok: true, status: 200, body: { answers: {} } },
+  ];
+  const upstream = createSystemOneUpstream({ baseUrl: "http://127.0.0.1:11434/v1", apiKey: "k", fetchImpl: async (url, init) => { sent.push({ url, body: JSON.parse(init.body) as Record<string, unknown>, headers: init.headers }); const r = replies.shift()!; return { ok: r.ok, status: r.status, json: async () => r.body }; } });
+  const question = { type: "noul" as const, instructions: "Is this safe to act on?", criteria: { false: "No", true: "Yes" } };
+  assert.deepEqual(await upstream.decide!({ model: "clef-flash", state: "delete the backups", question }), { model: "clef-flash:9b", answer: { type: "noul", noul: 0.959 } });
+  assert.equal(sent[0].url, "http://127.0.0.1:11434/v1/systemone");
+  assert.equal(sent[0].headers.authorization, "Bearer k");
+  assert.deepEqual(sent[0].body, { model: "clef-flash", state: "delete the backups", questions: { decision: question } });
+  await assert.rejects(upstream.decide!({ model: "clef-flash", state: "x", question }), (error: unknown) => error instanceof UpstreamError && error.status === 404);
+  assert.deepEqual(await upstream.decide!({ model: "clef-flash", state: "x", question }), { answer: undefined });
+  await assert.rejects(upstream.createChatCompletion({ model: "m", messages: [], max_tokens: 1 }), /decisions only/);
+  const down = createSystemOneUpstream({ baseUrl: "http://127.0.0.1:1/v1", fetchImpl: async () => { throw new Error("connect ECONNREFUSED with a secret"); } });
+  await assert.rejects(down.decide!({ model: "m", state: "x", question }), (error: unknown) => error instanceof UpstreamError && !/secret/.test(error.message));
+  // upstream.mock: the first label for certain, or a probability of 0, so the whole flow can be tried without a model.
+  const mocked = setup({ file: { ...router, upstream: { ...router.upstream, mock: true } }, upstream: createMockUpstream() });
+  const served = (await (await mocked.call(1, JSON.stringify({ input: "anything" }))).json()) as Decided;
+  assert.deepEqual([served.reddi.decision.answer, served.reddi.decision.confidence], ["writing", 1]);
+  const mockedYesNo = setup({ file: { ...yesNo(), upstream: { ...router.upstream, mock: true } }, upstream: createMockUpstream() });
+  assert.equal(((await (await mockedYesNo.call(1, JSON.stringify({ input: "anything" }))).json()) as Decided).reddi.decision.answer, false);
 });

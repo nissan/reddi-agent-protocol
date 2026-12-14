@@ -11,6 +11,7 @@ import { PublicKey } from "@solana/web3.js";
 import { baseUnitsToDecimal, DEFAULT_MAX_OUTPUT_TOKENS, directPaymentCurrency, ESCROW_DEVNET_MINTS, ESCROW_MAINNET_MINTS, providerMeteredTerms, tokenCostBaseUnits, type MeteredTerms } from "@redditech/x402-solana";
 import { MIN_ANSWER_TOKENS, type ClaudeEffort, type ClaudeThinking, type WebSearchConfig } from "./upstream.js";
 import type { CapacityLimits } from "./capacity.js";
+import { mediaPrice, parseMediaConfig, type MediaConfig } from "./media-config.js";
 import { DEFAULT_BUSY_CACHE_MS, DEFAULT_BUSY_TIMEOUT_MS, type BusyCheckConfig } from "./busy.js";
 import { DECISION_TOKENS_PER_UNIT, parseDecisionConfig, perDecisionToOutputPerMillion, type DecisionConfig } from "./decision.js";
 
@@ -43,11 +44,12 @@ export function tokenTerms(terms: ProviderTerms): MeteredTerms {
 }
 
 /** The provider's price in words, for the CLI: per decision for a decision provider, per million tokens otherwise. */
-export function priceSummary(config: Pick<ProviderConfig, "terms" | "decision">): string {
+export function priceSummary(config: Pick<ProviderConfig, "terms" | "decision"> & Partial<Pick<ProviderConfig, "exact" | "mppCharge" | "upto">>): string {
   const { price } = config.terms;
   if (!config.decision) return `${price.inputPerMillion} in / ${price.outputPerMillion} out ${price.currency} per million tokens`;
   const one = tokenCostBaseUnits(price, { inputTokens: 0, outputTokens: DECISION_TOKENS_PER_UNIT });
-  return `${baseUnitsToDecimal(one, directPaymentCurrency(price.currency)!.decimals)} ${price.currency} a decision, from Budgets only`;
+  const standard = config.exact?.enabled || config.mppCharge?.enabled || config.upto?.enabled;
+  return `${baseUnitsToDecimal(one, directPaymentCurrency(price.currency)!.decimals)} ${price.currency} a decision, ${standard ? "from Budgets and the standard payments switched on" : "from Budgets only"}`;
 }
 
 /** The V1 escrow and registry program. The same id on devnet and mainnet. */
@@ -57,6 +59,8 @@ export const DEFAULT_CONFIG_FILE = "provider.json";
 export const DEFAULT_REPLAY_FILE = ".rap-provider/accepted-escrows.log";
 export const DEFAULT_SESSION_FILE = ".rap-provider/sessions.jsonl";
 export const DEFAULT_BUDGET_FILE = ".rap-provider/budgets.jsonl";
+export const DEFAULT_EXACT_FILE = ".rap-provider/exact-payments.jsonl";
+export const DEFAULT_UPTO_FILE = ".rap-provider/upto-channels.jsonl";
 /** Slots in a minute at 400 ms a slot. */
 const SLOTS_PER_MINUTE = 150n;
 export const DEFAULT_PORT = 8787;
@@ -74,8 +78,9 @@ export interface ProviderConfigFile {
   publicUrl: string;
   /** The model this provider declares it serves. Receipts name it. */
   model: string;
-  upstream: {
-    /** "openai-compatible" (the default) calls `baseUrl`; "anthropic" calls Claude through the Anthropic API. */
+  /** The chat model behind the provider. A media provider (`media`) leaves it out: its model is named in `media.adapter`. */
+  upstream?: {
+    /** "openai-compatible" (the default) calls `baseUrl`; "anthropic" calls Claude through the Anthropic API; "systemone" asks a System One decision model at `baseUrl` (with `decision`). */
     provider?: string;
     /** An OpenAI-compatible base URL, for example https://openrouter.ai/api/v1 or http://localhost:11434/v1. */
     baseUrl?: string;
@@ -111,10 +116,14 @@ export interface ProviderConfigFile {
   };
   price: {
     currency: string;
-    /** Decimal price per million input and output tokens, in `currency`. Left out for a decision provider. */
+    /** Decimal price per million input and output tokens, in `currency`. A media provider gives `perSecond` or `perImage` instead; left out for a decision provider. */
     inputPerMillion?: string;
     outputPerMillion?: string;
     maxOutputTokens?: number;
+    /** A speech or video provider (`media`): the price of one second of what it makes, such as "0.02". */
+    perSecond?: string;
+    /** An image provider (`media`): the price of one image, such as "0.015". */
+    perImage?: string;
     /**
      * With `decision`: the price of one valid answer, as a decimal in
      * `currency` (for example "0.0002"), whatever the input's length. It
@@ -132,6 +141,21 @@ export interface ProviderConfigFile {
      * unit; it does not change how calls are metered or settled.
      */
     outputUnit?: { unit: string; tokensPerUnit: number };
+  };
+  /**
+   * Sells speech, images or video instead of chat (see `./media`): `kind`
+   * ("speech", "image" or "video"), the `adapter` that makes it
+   * (`openai-speech`, `openai-images` or, on devnet, `mock`), `limits` on a
+   * job, where `results` are kept and for how long, and a `refuse` list of
+   * words the provider will not take. Priced with `price.perSecond` or
+   * `price.perImage`. Jobs take text only.
+   */
+  media?: {
+    kind: string;
+    adapter: Record<string, unknown>;
+    limits?: { maxSeconds?: number; maxCount?: number; maxPromptChars?: number; maxFileMb?: number; jobTimeoutSeconds?: number; jobsPerBudget?: number; uncollectedPerBudget?: number; maxQueued?: number; minCharsPerSecond?: number };
+    results?: { dir?: string; keepHours?: number; linkHours?: number; maxStorageMb?: number };
+    refuse?: string[];
   };
   /**
    * Decision mode, off unless set: the model answers from a fixed set and each
@@ -239,6 +263,36 @@ export interface ProviderConfigFile {
    * token accounts it creates in a day, at about 0.002 SOL each and not
    * returned, when a payer closed its own before a payout (default 3).
    */
+  /**
+   * Other ways to be paid, each off unless switched on. `exact` is the
+   * standard x402 `exact` scheme: a buyer with an unmodified x402 client pays
+   * a fixed price for one call (its input plus its output limit, at list
+   * price) by plain transfer, the RAP fee goes to the treasury in the same
+   * transaction, and this provider pays that transaction's network fee. It is
+   * not RAP escrow: unused tokens are not refunded, and there is no judge or
+   * rating. USDC chat providers only. `maxFailedSettlesPerHour` (default 20)
+   * withdraws the offer for the rest of an hour once that many sponsored
+   * transactions failed in it; `file` records payments taken, so one taken and
+   * not served is refunded at the next start.
+   *
+   * `mppCharge` is the Machine Payments Protocol `charge` intent on Solana: a
+   * buyer with an unmodified MPP client (`@solana/pay-kit`, the `pay` CLI)
+   * pays the same fixed price the same way, with the same fee, the same
+   * refund when the model fails and the same limits. It needs
+   * `@solana/pay-kit` and `mppx` installed beside the kit, at the versions the
+   * kit names. Its payments are recorded in `payments.exact.file`.
+   *
+   * `upto` is the standard x402 `upto` scheme: the buyer deposits the most
+   * the call can cost into a Solana Foundation payment channel, and after the
+   * answer this provider claims only what the call used, sends the RAP fee in
+   * that same transaction, and the rest goes back to the buyer. This provider
+   * pays the network fees and fronts each channel's rent for about ten
+   * minutes. No judge and no rating. USDC chat providers only.
+   * `maxOpenChannels` (default 50) stops new offers while that many channels
+   * still hold this wallet's rent; `file` records every channel, so one left
+   * open by a stop is closed and its deposit returned at the next start.
+   */
+  payments?: { exact?: { enabled?: boolean; maxFailedSettlesPerHour?: number; file?: string }; mppCharge?: { enabled?: boolean; maxFailedSettlesPerHour?: number }; upto?: { enabled?: boolean; maxFailedSettlesPerHour?: number; maxOpenChannels?: number; file?: string } };
   budgets?: { enabled?: boolean; minReservation?: string; reserveCalls?: number; acceptedJudges?: string[]; minOpenMinutes?: number; file?: string; maxReservesPerHour?: number; maxPriorityFeeLamports?: number; maxFrontedRent?: string; maxPayerAccountsPerDay?: number };
   /**
    * The Solana Agent Registry (ERC-8004 on Solana). `asset` is this provider's
@@ -269,10 +323,12 @@ export interface ProviderConfig {
   wallet: string;
   publicUrl: string;
   model: string;
-  upstream: { provider: "openai-compatible" | "anthropic"; baseUrl?: string; model: string; apiKey?: string; apiKeyEnv: string; mock: boolean; timeoutMs: number; effort?: ClaudeEffort; thinking?: ClaudeThinking; warmUp?: { onStart: boolean; keepWarmMinutes?: number }; webSearch?: WebSearchConfig };
+  upstream: { provider: "openai-compatible" | "anthropic" | "systemone"; baseUrl?: string; model: string; apiKey?: string; apiKeyEnv: string; mock: boolean; timeoutMs: number; effort?: ClaudeEffort; thinking?: ClaudeThinking; warmUp?: { onStart: boolean; keepWarmMinutes?: number }; webSearch?: WebSearchConfig };
   terms: ProviderTerms;
   /** What one output unit is, when the provider counts output in units of what it makes. */
   outputUnit?: AdlOutputUnit;
+  /** Set for a provider that sells speech, images or video. */
+  media?: MediaConfig;
   /** Decision mode: the answers this provider can give, each sold at one price. Paid from Budgets only. */
   decision?: DecisionConfig;
   /** True while the price currency is in the paused list: no new locks are taken. */
@@ -297,6 +353,12 @@ export interface ProviderConfig {
   replayFile: string;
   sessions: { enabled: boolean; idleMs: number; file: string };
   budgets: { enabled: boolean; minReservationBaseUnits: bigint; reserveCalls: number; acceptedJudges: PublicKey[]; minOpenSlots: bigint; file: string; maxReservesPerHour: number; maxPriorityFeeLamports: bigint; maxFrontedRentLamports: bigint; maxPayerAccountsPerDay: number };
+  /** Standard x402 `exact` payments (`payments.exact`). Off unless switched on. */
+  exact: { enabled: boolean; maxFailedSettlesPerHour: number; file: string };
+  /** MPP `charge` payments (`payments.mppCharge`). Off unless switched on. */
+  mppCharge: { enabled: boolean; maxFailedSettlesPerHour: number };
+  /** Standard x402 `upto` payments (`payments.upto`). Off unless switched on. */
+  upto: { enabled: boolean; maxFailedSettlesPerHour: number; maxOpenChannels: number; file: string };
   /** Exact browser origins allowed to call the provider. Empty: none. */
   cors: { allowOrigins: string[] };
   port: number;
@@ -383,18 +445,32 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   const model = text(file.model);
   if (!model || model.length > 200) errors.push("model: name the model this provider serves");
 
-  const upstreamRaw = isRecord(file.upstream) ? file.upstream : {};
+  // A media provider's model is named in media.adapter: it has no chat model, system prompt or sessions.
+  const hasMedia = file.media !== undefined;
+  if (hasMedia) {
+    if (file.upstream !== undefined) errors.push("upstream: a media provider has no chat model; name its model server in media.adapter");
+    if (file.systemPrompt !== undefined || file.systemPromptFile !== undefined) errors.push("systemPrompt: a media provider has no system prompt");
+    if (isRecord(file.sessions) && file.sessions.enabled === true) errors.push("sessions.enabled: a media provider is paid from Budgets, or one lock a job; it has no sessions");
+  }
+  const media = hasMedia ? parseMediaConfig(file.media, { network, model, env, isServiceUrl: (value) => serviceUrl(value, { allowHttpAnywhere: true }) !== undefined }, errors) : undefined;
+  const upstreamRaw = !hasMedia && isRecord(file.upstream) ? file.upstream : {};
   const mock = upstreamRaw.mock === true;
   const upstreamProvider = text(upstreamRaw.provider) || "openai-compatible";
-  if (upstreamProvider !== "openai-compatible" && upstreamProvider !== "anthropic") errors.push('upstream.provider: must be "openai-compatible" or "anthropic"');
+  if (upstreamProvider !== "openai-compatible" && upstreamProvider !== "anthropic" && upstreamProvider !== "systemone") errors.push('upstream.provider: must be "openai-compatible", "anthropic" or "systemone"');
   const claude = upstreamProvider === "anthropic";
+  // A System One decision model: asked one typed question, answers with probabilities. It sells decisions and nothing else.
+  const systemOne = upstreamProvider === "systemone";
+  if (systemOne) {
+    if (file.decision === undefined) errors.push('decision: a System One model (upstream.provider "systemone") sells decisions; add a decision block with its answers and question');
+    if (file.systemPrompt !== undefined || file.systemPromptFile !== undefined) errors.push("systemPrompt: a System One model takes no system prompt; put what it is asked in decision.question");
+  }
   const baseUrl = claude ? "" : text(upstreamRaw.baseUrl).replace(/\/+$/, "");
   const effort = text(upstreamRaw.effort);
   if (effort && (!claude || !CLAUDE_EFFORTS.includes(effort as ClaudeEffort))) errors.push(`upstream.effort: only for the anthropic provider, one of ${CLAUDE_EFFORTS.join(", ")}`);
   const thinking = text(upstreamRaw.thinking);
   if (thinking && (!claude || (thinking !== "adaptive" && thinking !== "off"))) errors.push('upstream.thinking: only for the anthropic provider, "adaptive" or "off"');
   // A model on the operator's own network may be plain http; the key is then the operator's concern.
-  if (!mock && !claude && !serviceUrl(baseUrl, { allowHttpAnywhere: true })) errors.push('upstream.baseUrl: must be an OpenAI-compatible base URL such as "https://openrouter.ai/api/v1", or set upstream.mock to true');
+  if (!hasMedia && !mock && !claude && !serviceUrl(baseUrl, { allowHttpAnywhere: true })) errors.push(systemOne ? 'upstream.baseUrl: must be the base URL of a server with a /systemone route, such as "http://127.0.0.1:11434/v1" for Ollama, or set upstream.mock to true' : 'upstream.baseUrl: must be an OpenAI-compatible base URL such as "https://openrouter.ai/api/v1", or set upstream.mock to true');
   const apiKeyEnv = text(upstreamRaw.apiKeyEnv) || "UPSTREAM_API_KEY";
   if (!/^[A-Z_][A-Z0-9_]*$/.test(apiKeyEnv)) errors.push("upstream.apiKeyEnv: must be the name of an environment variable");
   const timeoutMs = upstreamRaw.timeoutMs === undefined ? 120_000 : Number(upstreamRaw.timeoutMs);
@@ -408,7 +484,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       if (raw.onStart !== undefined && typeof raw.onStart !== "boolean") errors.push("upstream.warmUp.onStart: must be true or false");
       const minutes = raw.keepWarmMinutes === undefined ? undefined : Number(raw.keepWarmMinutes);
       if (minutes !== undefined && (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 1_440)) errors.push("upstream.warmUp.keepWarmMinutes: must be a whole number from 1 to 1440");
-      if (mock || claude) errors.push("upstream.warmUp: only for a model you run (an OpenAI-compatible baseUrl, not mock or anthropic)");
+      if (mock || claude || systemOne) errors.push("upstream.warmUp: only for a chat model you run (an OpenAI-compatible baseUrl, not mock, anthropic or systemone)");
       else if (onStart || minutes !== undefined) warmUp = { onStart, ...(minutes !== undefined ? { keepWarmMinutes: minutes } : {}) };
     }
   }
@@ -430,7 +506,16 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
     }
   }
 
-  const priceRaw = isRecord(file.price) ? file.price : {};
+  const priceGiven: Record<string, unknown> = isRecord(file.price) ? file.price : {};
+  // A media provider's plain price becomes the per-token price everything below works with.
+  let priceRaw = priceGiven;
+  if (hasMedia) {
+    const plain = media ? mediaPrice(media.kind, priceGiven, errors) : undefined;
+    priceRaw = { currency: priceGiven.currency, inputPerMillion: "0", outputPerMillion: plain?.outputPerMillion ?? "1", ...(plain ? { outputUnit: plain.outputUnit } : {}), maxOutputTokens: media?.maxUnits ?? 1 };
+  } else {
+    if (priceGiven.perSecond !== undefined) errors.push("price.perSecond: only for a speech or video provider (media)");
+    if (priceGiven.perImage !== undefined) errors.push("price.perImage: only for an image provider (media)");
+  }
   const currency = text(priceRaw.currency);
   const programId = text(file.programId) || DEFAULT_ESCROW_PROGRAM_ID;
   if (!isAddress(programId)) errors.push("programId: must be a Solana address");
@@ -561,14 +646,15 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   let decision: DecisionConfig | undefined;
   let price = { inputPerMillion: text(priceRaw.inputPerMillion), outputPerMillion: text(priceRaw.outputPerMillion), maxOutputTokens: priceRaw.maxOutputTokens };
   if (file.decision !== undefined) {
-    decision = parseDecisionConfig(file.decision, errors);
+    if (file.media !== undefined) errors.push("decision: a provider sells media jobs or decisions, not both; run two providers");
+    decision = parseDecisionConfig(file.decision, errors, { systemOne });
     const perDecision = text(priceRaw.perDecision);
     const decimals = directPaymentCurrency(currency)?.decimals ?? 6;
     const perMillion = perDecisionToOutputPerMillion(perDecision);
     if (!perMillion || (perDecision.split(".")[1] ?? "").length > decimals || !/[1-9]/.test(perDecision)) errors.push(`price.perDecision: a decision provider needs the price of one answer, a positive decimal with at most ${decimals} decimal places (for example "0.0002")`);
     else price = { inputPerMillion: "0", outputPerMillion: perMillion, maxOutputTokens: DECISION_TOKENS_PER_UNIT };
     for (const key of ["inputPerMillion", "outputPerMillion", "maxOutputTokens", "outputUnit"]) if (priceRaw[key] !== undefined) errors.push(`price.${key}: a decision provider is priced by price.perDecision alone`);
-    if (!isRecord(file.budgets) || file.budgets.enabled !== true) errors.push("budgets.enabled: a decision provider is paid from Budgets only; turn budgets on");
+    if (!isRecord(file.budgets) || file.budgets.enabled !== true) errors.push("budgets.enabled: a decision provider takes no lock and is paid from Budgets first; turn budgets on");
     if (sessionsEnabled) errors.push("sessions.enabled: a decision provider is paid from Budgets only; leave sessions off");
     if (webSearch) errors.push("upstream.webSearch: a decision provider does not search the web");
   } else if (priceRaw.perDecision !== undefined) errors.push("price.perDecision: needs a decision block saying which answers the provider gives");
@@ -627,7 +713,8 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   if (!Number.isSafeInteger(maxPayerAccountsPerDay) || maxPayerAccountsPerDay < 0 || maxPayerAccountsPerDay > 1_000) errors.push("budgets.maxPayerAccountsPerDay: must be a whole number from 0 to 1000");
   const minReservationText = budgetsRaw?.minReservation === undefined ? "0.10" : text(budgetsRaw.minReservation);
   if (!/^\d{1,9}(\.\d{1,9})?$/.test(minReservationText) || Number(minReservationText) <= 0) errors.push("budgets.minReservation: must be a positive decimal amount in the price currency");
-  const reserveCalls = budgetsRaw?.reserveCalls === undefined ? 10 : Number(budgetsRaw.reserveCalls);
+  // A media job's calls each allow the whole job's worst case, so ten of them would ask a buyer for a large slice: two cover a job.
+  const reserveCalls = budgetsRaw?.reserveCalls === undefined ? (file.media !== undefined ? 2 : 10) : Number(budgetsRaw.reserveCalls);
   if (!Number.isSafeInteger(reserveCalls) || reserveCalls < 1 || reserveCalls > 1_000) errors.push("budgets.reserveCalls: must be a whole number from 1 to 1000");
   const minOpenMinutes = budgetsRaw?.minOpenMinutes === undefined ? 60 : Number(budgetsRaw.minOpenMinutes);
   if (!Number.isSafeInteger(minOpenMinutes) || minOpenMinutes < 10 || minOpenMinutes > 10_080) errors.push("budgets.minOpenMinutes: must be a whole number from 10 to 10080");
@@ -637,6 +724,40 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   else for (const judge of judgesRaw) {
     if (typeof judge === "string" && isAddress(judge.trim())) acceptedJudges.push(new PublicKey(judge.trim()));
     else errors.push(`budgets.acceptedJudges: ${String(judge)} is not an address`);
+  }
+  const paymentsRaw = file.payments === undefined ? {} : isRecord(file.payments) ? file.payments : undefined;
+  if (!paymentsRaw) errors.push("payments: must be an object");
+  const exactRaw = paymentsRaw?.exact === undefined ? {} : isRecord(paymentsRaw.exact) ? paymentsRaw.exact : undefined;
+  if (!exactRaw) errors.push("payments.exact: must be an object");
+  if (exactRaw?.enabled !== undefined && typeof exactRaw.enabled !== "boolean") errors.push("payments.exact.enabled: must be true or false");
+  const exactEnabled = exactRaw?.enabled === true;
+  const maxFailedSettlesPerHour = exactRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(exactRaw.maxFailedSettlesPerHour);
+  if (!Number.isSafeInteger(maxFailedSettlesPerHour) || maxFailedSettlesPerHour < 1 || maxFailedSettlesPerHour > 1_000) errors.push("payments.exact.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
+  if (exactEnabled) {
+    // A plain transfer in USDC for a chat call, one decision or a one-call media job.
+    if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.exact.enabled: standard exact payments are in USDC only for now");
+  }
+  const mppRaw = paymentsRaw?.mppCharge === undefined ? {} : isRecord(paymentsRaw.mppCharge) ? paymentsRaw.mppCharge : undefined;
+  if (!mppRaw) errors.push("payments.mppCharge: must be an object");
+  if (mppRaw?.enabled !== undefined && typeof mppRaw.enabled !== "boolean") errors.push("payments.mppCharge.enabled: must be true or false");
+  const mppEnabled = mppRaw?.enabled === true;
+  const mppMaxFailedSettlesPerHour = mppRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(mppRaw.maxFailedSettlesPerHour);
+  if (!Number.isSafeInteger(mppMaxFailedSettlesPerHour) || mppMaxFailedSettlesPerHour < 1 || mppMaxFailedSettlesPerHour > 1_000) errors.push("payments.mppCharge.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
+  if (mppEnabled) {
+    // The same bounds as `exact`: a plain transfer in USDC.
+    if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.mppCharge.enabled: MPP charge payments are in USDC only for now");
+  }
+  const uptoRaw = paymentsRaw?.upto === undefined ? {} : isRecord(paymentsRaw.upto) ? paymentsRaw.upto : undefined;
+  if (!uptoRaw) errors.push("payments.upto: must be an object");
+  if (uptoRaw?.enabled !== undefined && typeof uptoRaw.enabled !== "boolean") errors.push("payments.upto.enabled: must be true or false");
+  const uptoEnabled = uptoRaw?.enabled === true;
+  const uptoMaxFailedSettlesPerHour = uptoRaw?.maxFailedSettlesPerHour === undefined ? 20 : Number(uptoRaw.maxFailedSettlesPerHour);
+  if (!Number.isSafeInteger(uptoMaxFailedSettlesPerHour) || uptoMaxFailedSettlesPerHour < 1 || uptoMaxFailedSettlesPerHour > 1_000) errors.push("payments.upto.maxFailedSettlesPerHour: must be a whole number from 1 to 1000");
+  const uptoMaxOpenChannels = uptoRaw?.maxOpenChannels === undefined ? 50 : Number(uptoRaw.maxOpenChannels);
+  if (!Number.isSafeInteger(uptoMaxOpenChannels) || uptoMaxOpenChannels < 1 || uptoMaxOpenChannels > 10_000) errors.push("payments.upto.maxOpenChannels: must be a whole number from 1 to 10000");
+  if (uptoEnabled) {
+    // A channel in USDC for a chat call, one decision or a one-call media job.
+    if (isRecord(file.price) && text(file.price.currency).toUpperCase() !== "USDC") errors.push("payments.upto.enabled: standard upto payments are in USDC only for now");
   }
   const corsRaw = file.cors === undefined ? {} : isRecord(file.cors) ? file.cors : undefined;
   if (!corsRaw) errors.push("cors: must be an object");
@@ -667,7 +788,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       publicUrl,
       model,
       upstream: {
-        provider: claude ? "anthropic" : "openai-compatible",
+        provider: claude ? "anthropic" : systemOne ? "systemone" : "openai-compatible",
         ...(baseUrl ? { baseUrl } : {}),
         model: text(upstreamRaw.model) || model,
         ...(apiKey ? { apiKey } : {}),
@@ -681,6 +802,7 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       },
       terms,
       ...(outputUnit ? { outputUnit } : {}),
+      ...(media ? { media } : {}),
       ...(decision ? { decision } : {}),
       paused: pausedCurrencies.includes(currency),
       pausedCurrencies,
@@ -698,6 +820,9 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
       replayFile: text(file.replayFile) || DEFAULT_REPLAY_FILE,
       sessions: { enabled: sessionsEnabled, idleMs: idleSeconds * 1_000, file: text(sessionsRaw?.file) || DEFAULT_SESSION_FILE },
       budgets: { enabled: budgetsRaw?.enabled === true, minReservationBaseUnits, reserveCalls, acceptedJudges, minOpenSlots: BigInt(minOpenMinutes) * SLOTS_PER_MINUTE, file: text(budgetsRaw?.file) || DEFAULT_BUDGET_FILE, maxReservesPerHour, maxPriorityFeeLamports: BigInt(maxPriorityFeeLamports), maxFrontedRentLamports, maxPayerAccountsPerDay },
+      exact: { enabled: exactEnabled, maxFailedSettlesPerHour, file: text(exactRaw?.file) || DEFAULT_EXACT_FILE },
+      mppCharge: { enabled: mppEnabled, maxFailedSettlesPerHour: mppMaxFailedSettlesPerHour },
+      upto: { enabled: uptoEnabled, maxFailedSettlesPerHour: uptoMaxFailedSettlesPerHour, maxOpenChannels: uptoMaxOpenChannels, file: text(uptoRaw?.file) || DEFAULT_UPTO_FILE },
       cors: { allowOrigins },
       port,
     },
@@ -707,6 +832,23 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
 /** A starting config for `rap-provider init`. Mock upstream, devnet, USDC. */
 /** The Solana CLI's default keypair, which `init` points at until the operator names a dedicated provider key. */
 export const SOLANA_CLI_DEFAULT_KEY = "~/.config/solana/id.json";
+
+/** A starting config for `rap-provider init --media <kind>`: the mock adapter, devnet, USDC, Budgets on. */
+export function exampleMediaConfig(wallet: string, kind: "speech" | "image" | "video"): ProviderConfigFile {
+  const what = { speech: "Reads a script aloud.", image: "Makes images from a text prompt.", video: "Makes short video clips from a text prompt." }[kind];
+  return {
+    name: `My ${kind} provider`,
+    description: `${what} Describe the model and what it is good at.`,
+    network: "solana-devnet",
+    wallet,
+    publicUrl: `http://localhost:${DEFAULT_PORT}`,
+    model: `my-${kind}-model`,
+    price: { currency: "USDC", ...(kind === "image" ? { perImage: "0.015" } : { perSecond: kind === "speech" ? "0.02" : "0.10" }) },
+    media: { kind, adapter: { type: "mock" }, limits: kind === "image" ? { maxCount: 4 } : { maxSeconds: kind === "speech" ? 60 : 5 }, results: { keepHours: 24 } },
+    budgets: { enabled: true },
+    keypairPath: SOLANA_CLI_DEFAULT_KEY,
+  };
+}
 
 export function exampleConfig(wallet: string): ProviderConfigFile {
   return {

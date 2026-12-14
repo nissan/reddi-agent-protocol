@@ -1,6 +1,6 @@
 {
   "name": "@redditech/x402-solana",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "x402 payments on Solana for Reddi Agent Protocol: per-token pricing, metered escrow, payment checks and receipts for AI agent buyers and providers.",
   "license": "MIT",
   "repository": {
@@ -108,6 +108,11 @@
       "types": "./dist/rating.d.ts",
       "import": "./dist/rating.js",
       "require": "./dist/rating.js"
+    },
+    "./x402-v2": {
+      "types": "./dist/x402-v2.d.ts",
+      "import": "./dist/x402-v2.js",
+      "require": "./dist/x402-v2.js"
     },
     "./package.json": "./package.json"
   },

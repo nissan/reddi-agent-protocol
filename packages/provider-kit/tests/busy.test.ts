@@ -234,3 +234,18 @@ test("doctor times a cold start only for a model on the operator's own machine o
   assert.equal(busy.checks.find((c) => c.name === "Busy check")!.status, "warn");
   assert.match(busy.checks.find((c) => c.name === "Cold start")!.detail, /was not loaded/);
 });
+
+test("malformed GPU status blocks a quote until a healthy probe", async () => {
+  for (const invalid of [{}, { models: {} }, { models: [null] }, { models: [{ size_vram: 1 }] }]) {
+    let body: unknown = invalid;
+    const probe = createBusyProbe({ kind: "ollama", baseUrl: "http://localhost", model: "ours", cacheMs: 0, timeoutMs: 500 }, {
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => body }),
+    });
+    const { unpaid } = setup({}, heldUpstream(), probe);
+    const response = await unpaid();
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("payment-required"), null);
+    body = { models: [] };
+    assert.equal((await unpaid()).status, 402);
+  }
+});

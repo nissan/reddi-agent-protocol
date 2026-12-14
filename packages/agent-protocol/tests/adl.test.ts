@@ -11,11 +11,13 @@ import {
   adlNameSlug,
   adlPricePerUnit,
   adlProblems,
+  adlStandardPayment,
   buildProviderAdl,
   checkAdlConformance,
   formatAdlDocument,
   parseAdlDocument,
   providerTermsFromAdl,
+  standardPaymentsFromAdl,
   type ProviderAdlInput,
 } from '../dist/adl.js';
 
@@ -154,6 +156,39 @@ describe('providerTermsFromAdl', () => {
     assert.ok(read.ok);
     assert.equal(read.terms.currency, 'AUDD');
     assert.deepEqual(read.terms.price, { per: 'token', inputPerMillion: '0.90', outputPerMillion: '3.60', maxPerCall: '0.05' });
+  });
+  it('states standard payments beside the escrow charge, and refuses a document that dresses one up', () => {
+    const doc = buildProviderAdl({ ...provider, standardPayments: ['x402-exact', 'x402-upto', 'mpp-charge', 'x402-exact'] });
+    assert.equal(checkAdlConformance(doc, { requestedLevel: 3 }).status, 'pass');
+    const read = providerTermsFromAdl(doc);
+    assert.ok(read.ok);
+    assert.deepEqual(read.terms.standardPayments, [
+      { rail: 'x402-exact', protocol: 'x402', scheme: 'exact', refundOfUnusedTokens: false, judge: false, rating: false },
+      { rail: 'x402-upto', protocol: 'x402', scheme: 'upto', refundOfUnusedTokens: true, judge: false, rating: false },
+      { rail: 'mpp-charge', protocol: 'mpp', scheme: 'charge', refundOfUnusedTokens: false, judge: false, rating: false },
+    ]);
+    // The charge intent is still RAP escrow, alone.
+    const intents = (doc.extensions as { x402: { intents: { settlement: string }[] } }).x402.intents;
+    assert.deepEqual(intents.map((i) => i.settlement), ['metered-escrow']);
+    // None stated: nothing in the document or the terms.
+    const plain = buildProviderAdl(provider);
+    assert.equal((plain.extensions as { identity: Record<string, unknown> }).identity.standardPayments, undefined);
+    const plainRead = providerTermsFromAdl(plain);
+    assert.ok(plainRead.ok && plainRead.terms.standardPayments === undefined);
+    assert.deepEqual(standardPaymentsFromAdl(plain), { ok: true, payments: [] });
+    // A direct payment that claims a judge, a rating or a refund it does not have, an unknown rail, a repeat or a wrong shape: refused.
+    const withEntries = (entries: unknown) => {
+      const copy = structuredClone(doc) as { extensions: { identity: Record<string, unknown> } };
+      copy.extensions.identity.standardPayments = entries;
+      return providerTermsFromAdl(copy as never);
+    };
+    const exact = adlStandardPayment('x402-exact');
+    for (const bad of [[{ ...exact, judge: true }], [{ ...exact, rating: true }], [{ ...exact, refundOfUnusedTokens: true }], [{ ...exact, rail: 'card' }], [exact, exact], [{ ...exact, extra: 1 }], ['x402-exact'], 'x402-exact', [{ rail: 'constructor' }]]) {
+      const refused = withEntries(bad);
+      assert.equal(refused.ok, false, JSON.stringify(bad));
+      assert.ok(!refused.ok && refused.problems.every((problem) => problem.startsWith('extensions.identity.standardPayments')), JSON.stringify(bad));
+    }
+    assert.equal(withEntries([adlStandardPayment('x402-upto')]).ok, true);
   });
   it('builds and reads back a media provider that takes Budgets', () => {
     const judge = '9Zv4HWNRt5WzSjBkbmJnGPtAT7vrcG8NxTzcd2iGF576';

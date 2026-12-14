@@ -108,6 +108,54 @@ export type AdlDecisionTerms = {
     answerSchema: Record<string, unknown>;
     latencyBudget?: string;
 };
+/**
+ * Standard ways to pay a provider beside RAP escrow: the x402 `exact` and
+ * `upto` schemes and the MPP `charge` intent. They are direct payments, so
+ * none of them has a judge or a rating; only `upto` returns what a call did
+ * not use. A document states them under `extensions.identity.standardPayments`
+ * and never as a charge intent: the charge intent is RAP escrow.
+ */
+export declare const ADL_STANDARD_PAYMENT_RAILS: {
+    readonly "x402-exact": {
+        readonly protocol: "x402";
+        readonly scheme: "exact";
+        readonly refundOfUnusedTokens: false;
+    };
+    readonly "x402-upto": {
+        readonly protocol: "x402";
+        readonly scheme: "upto";
+        readonly refundOfUnusedTokens: true;
+    };
+    readonly "mpp-charge": {
+        readonly protocol: "mpp";
+        readonly scheme: "charge";
+        readonly refundOfUnusedTokens: false;
+    };
+};
+export type AdlStandardPaymentRail = keyof typeof ADL_STANDARD_PAYMENT_RAILS;
+export type AdlStandardPayment = {
+    rail: AdlStandardPaymentRail;
+    protocol: "x402" | "mpp";
+    scheme: "exact" | "upto" | "charge";
+    refundOfUnusedTokens: boolean;
+    judge: false;
+    rating: false;
+};
+/** What a document states for one standard rail. */
+export declare function adlStandardPayment(rail: AdlStandardPaymentRail): AdlStandardPayment;
+/**
+ * The standard payments a document states, checked: every entry must be a
+ * known rail stated exactly as `adlStandardPayment` states it, once. A
+ * document that claims a judge, a rating or a refund a rail does not have is
+ * refused, never corrected.
+ */
+export declare function standardPaymentsFromAdl(doc: AdlDocument): {
+    ok: true;
+    payments: AdlStandardPayment[];
+} | {
+    ok: false;
+    problems: string[];
+};
 /** The id of the output check a decision provider's ADL carries. */
 export declare const ADL_DECISION_GATE_ID = "decision-answer-shape";
 /**
@@ -139,6 +187,8 @@ export interface ProviderAdlInput {
     budget?: AdlBudgetTerms;
     /** For a provider priced per decision: the shape of its answers. Needs `price.outputUnit.unit: "decision"`. */
     decision?: AdlDecisionTerms;
+    /** Standard payments the provider also takes, beside RAP escrow. Left out or empty: none. */
+    standardPayments?: readonly AdlStandardPaymentRail[];
 }
 /**
  * The schema's provider family for a model id: providers speak the
@@ -175,6 +225,8 @@ export interface ProviderAdlTerms {
     budget?: AdlBudgetTerms;
     /** For a provider priced per decision that states its answers: the schema every paid answer meets. */
     decision?: AdlDecisionTerms;
+    /** `extensions.identity.standardPayments`: standard payments the provider takes beside RAP escrow. */
+    standardPayments?: AdlStandardPayment[];
 }
 /**
  * A provider's listing terms from its ADL: the document must pass Level 3 and

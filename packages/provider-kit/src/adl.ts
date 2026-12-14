@@ -5,7 +5,7 @@
  * different things, and the app refuses a listing whose ADL does not pass
  * Level 3 or does not match it.
  */
-import { ADL_V03_LAUNCH_RATE, ADL_V03_PROTOCOL_FEE_BPS, buildProviderAdl, checkAdlConformance, formatAdlDocument, type AdlBudgetTerms, type AdlConformanceReport, type AdlDocument } from "@redditech/agent-protocol/adl";
+import { ADL_V03_LAUNCH_RATE, ADL_V03_PROTOCOL_FEE_BPS, buildProviderAdl, checkAdlConformance, formatAdlDocument, type AdlBudgetTerms, type AdlConformanceReport, type AdlDocument, type AdlStandardPaymentRail } from "@redditech/agent-protocol/adl";
 import { baseUnitsToDecimal, directPaymentCurrency, inputTokenBound, LAUNCH_PROTOCOL_FEE_BPS, LAUNCH_RATE_ENDS_AT_MS, PROTOCOL_FEE_BPS, tokenCostBaseUnits } from "@redditech/x402-solana";
 import { AGENT_REGISTRATION_PATH, buildAgentRegistrationFile, withAdlAgentRegistration, type AgentRegistrationFile } from "@redditech/agent-protocol/solana-agent-registry";
 import { MAX_BODY_BYTES, type ProviderConfig } from "./config.js";
@@ -53,9 +53,20 @@ export function providerAdl(config: ProviderConfig): AdlDocument {
   return asset ? withAdlAgentRegistration(document, config.network, asset) : document;
 }
 
+/**
+ * The standard payments this provider switched on beside RAP escrow, as its
+ * ADL states them. None for a provider paid in SOL: the handler offers these
+ * rails to calls paid in USDC alone.
+ */
+export function standardPaymentRails(config: ProviderConfig): AdlStandardPaymentRail[] {
+  if (config.terms.price.currency === "SOL") return [];
+  return [...(config.exact.enabled ? (["x402-exact"] as const) : []), ...(config.upto.enabled ? (["x402-upto"] as const) : []), ...(config.mppCharge.enabled ? (["mpp-charge"] as const) : [])];
+}
+
 function baseProviderAdl(config: ProviderConfig): AdlDocument {
   const { terms } = config;
   const budget = budgetTerms(config);
+  const standardPayments = standardPaymentRails(config);
   return buildProviderAdl({
     name: config.name,
     ...(config.description ? { description: config.description } : {}),
@@ -68,6 +79,7 @@ function baseProviderAdl(config: ProviderConfig): AdlDocument {
     price: { per: "token", inputPerMillion: terms.price.inputPerMillion, outputPerMillion: terms.price.outputPerMillion, maxPerCall: maxPerCall(config), ...(config.outputUnit ? { outputUnit: config.outputUnit } : {}) },
     endpointUrl: config.publicUrl,
     ...(budget ? { budget } : {}),
+    ...(standardPayments.length > 0 ? { standardPayments } : {}),
     ...(config.decision ? { decision: { answerSchema: config.decision.answerSchema, ...(config.decision.typicalLatencyMs !== undefined ? { latencyBudget: `${config.decision.typicalLatencyMs}ms` } : {}) } } : {}),
   });
 }
