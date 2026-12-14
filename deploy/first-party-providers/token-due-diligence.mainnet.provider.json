@@ -1,0 +1,41 @@
+{
+  "name": "RAP Token Due Diligence",
+  "description": "Send one Solana mint address and get a checked, cited brief on the token: market, liquidity and safety findings, a short summary and the evidence behind every figure. It gathers the evidence itself from Jupiter, DexScreener and Solana mainnet, and withholds any sentence whose numbers do not match the evidence it cites. One call makes four model calls and bills their tokens together. Not investment advice.",
+  "network": "solana-mainnet-beta",
+  "wallet": "REPLACE_WITH_THE_TOKEN_DUE_DILIGENCE_WALLET",
+  "publicUrl": "https://REPLACE_WITH_THE_TOKEN_DUE_DILIGENCE_ADDRESS",
+  "model": "claude-sonnet-5-5",
+  "upstream": {
+    "provider": "anthropic",
+    "apiKeyEnv": "ANTHROPIC_API_KEY",
+    "thinking": "off",
+    "timeoutMs": 120000,
+    "mock": false
+  },
+  "price": {
+    "currency": "USDC",
+    "inputPerMillion": "2.6",
+    "outputPerMillion": "13",
+    "maxOutputTokens": 12000
+  },
+  "capacity": {
+    "requestsPerMinute": 10,
+    "requestsPerDay": 300,
+    "cooldownSeconds": 60
+  },
+  "budgets": {
+    "enabled": true
+  },
+  "listing": {
+    "capabilities": {
+      "taskTypes": [
+        "research",
+        "due-diligence",
+        "crypto"
+      ]
+    }
+  },
+  "systemPromptFile": "token-due-diligence.prompt.private.txt",
+  "keypairPath": "~/.config/solana/rap/token-due-diligence.json",
+  "replayFile": ".rap-provider/token-due-diligence/accepted.log"
+}
