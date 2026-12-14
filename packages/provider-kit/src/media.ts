@@ -27,7 +27,7 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { join, resolve, sep } from "node:path";
 import { commandWorkDir, mediaAdapterFor, type CheckedJob, type MediaAdapter } from "./media-adapters.js";
 import { clearCommandWork } from "./media-command.js";
-import { LENGTH_TOLERANCE, TOKENS_PER_SECOND, videoWorstUnits, type MediaConfig, type MediaKind } from "./media-config.js";
+import { LENGTH_TOLERANCE, TOKENS_PER_SECOND, videoLengthLimit, videoWorstUnits, type MediaConfig, type MediaKind } from "./media-config.js";
 import { MEDIA_CONTENT_TYPES, measureMediaFile, type MediaFileType } from "./media-measure.js";
 import { UpstreamRefusal, type Upstream, type UpstreamCaller, type UpstreamRequest } from "./upstream.js";
 
@@ -294,6 +294,9 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
     return { job: { kind: "video", prompt, seconds }, worstUnits: videoWorstUnits(seconds) };
   }
 
+  // A frame-count model's clip runs one frame past its asked length (see videoLengthLimit).
+  const adapterFps = media.adapter.type === "comfyui" || media.adapter.type === "rgpu" ? media.adapter.fps : undefined;
+  const lengthLimit = media.kind === "video" ? videoLengthLimit(limits.maxSeconds, adapterFps) : limits.maxSeconds * LENGTH_TOLERANCE;
   /** Measures what the adapter returned and keeps the files. Throws with the reason when the result cannot be sold. */
   function accept(task: MediaTask, job: CheckedJob, results: Uint8Array[]): void {
     if (!Array.isArray(results) || results.length === 0) throw new Error("the model returned no file");
@@ -305,7 +308,7 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
         if (!(bytes instanceof Uint8Array) || bytes.length === 0) throw new Error("the model returned an empty file");
         if (bytes.length > limits.maxFileBytes) throw new Error(`the result is larger than this provider's file limit (${Math.round(limits.maxFileBytes / 1024 / 1024)} MB)`);
         const measured = measureMediaFile(media.kind, bytes);
-        if (measured.seconds !== undefined && measured.seconds > limits.maxSeconds * LENGTH_TOLERANCE) throw new Error(`the result runs ${measured.seconds.toFixed(1)} seconds, over this provider's limit of ${limits.maxSeconds}`);
+        if (measured.seconds !== undefined && measured.seconds > lengthLimit) throw new Error(`the result runs ${measured.seconds.toFixed(1)} seconds, over this provider's limit of ${limits.maxSeconds}`);
         kept.push({ bytes, file: { name: `out-${kept.length + 1}.${measured.type}`, type: measured.type, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), ...(measured.seconds !== undefined ? { seconds: Math.round(measured.seconds * 1_000) / 1_000 } : {}) } });
       } catch (error) {
         firstProblem ??= error instanceof Error ? error.message : "the result could not be read";
