@@ -61,7 +61,7 @@ const AUDD_NAMES = ["humaniser-audd", "writing-style-audd", "script-writer-audd"
 const SOL_NAMES = ["humaniser-sol", "writing-style-sol", "script-writer-sol"] as const;
 const isAudd = (name: ProviderName) => (AUDD_NAMES as readonly string[]).includes(name);
 const isSol = (name: ProviderName) => (SOL_NAMES as readonly string[]).includes(name);
-// Ported from Reddi-REDD: free models on devnet, Claude Haiku 5.5 on mainnet (tested in token-dd.test.ts).
+// Ported from Reddi-REDD: free models on devnet, Claude Sonnet 5.5 on mainnet (tested in token-dd.test.ts).
 const TOKEN_NAMES = ["token-market", "token-liquidity", "token-safety", "brief-composer", "token-due-diligence"] as const;
 const isToken = (name: ProviderName) => (TOKEN_NAMES as readonly string[]).includes(name);
 

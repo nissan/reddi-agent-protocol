@@ -334,15 +334,15 @@ for (const name of TOKEN_NAMES) {
     assert.doesNotMatch(`${c.name} ${c.description}`, /coingecko/i);
   });
 
-  test(`${name} serves mainnet on Claude Haiku 5.5 at its list rate x 1.30, judge-free, with no devnet wording`, () => {
+  test(`${name} serves mainnet on Claude Sonnet 5.5 at its list rate x 1.30, judge-free, with no devnet wording`, () => {
     const mainnet = loadProvider(name, env(name, { PROVIDERS_NETWORK: "mainnet", ANTHROPIC_API_KEY: "test", SOLANA_RPC_URL: "https://rpc.example.com" }), () => pool);
     assert.ok(mainnet.ok, mainnet.ok ? "" : mainnet.message);
     const c = mainnet.provider.config;
     assert.equal(c.network, "solana-mainnet-beta");
-    assert.equal(c.model, "claude-haiku-5-5");
+    assert.equal(c.model, "claude-sonnet-5-5");
     assert.equal(c.upstream.provider, "anthropic");
-    // Haiku 5.5 lists $0.10 in / $0.50 out per million (platform.claude.com pricing, read 14 Dec 2026); x 1.30.
-    assert.deepEqual([c.terms.price.currency, c.terms.price.inputPerMillion, c.terms.price.outputPerMillion], ["USDC", "0.13", "0.65"]);
+    // Sonnet 5.5 lists $2 in / $10 out per million (platform.claude.com pricing, read 14 Dec 2026); x 1.30.
+    assert.deepEqual([c.terms.price.currency, c.terms.price.inputPerMillion, c.terms.price.outputPerMillion], ["USDC", "2.6", "13"]);
     assert.equal(c.budgets.enabled, true);
     assert.deepEqual(c.budgets.acceptedJudges, []);
     assert.doesNotMatch(`${c.name} ${c.description}`, /devnet|free model|coingecko/i);

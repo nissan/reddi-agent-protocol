@@ -101,8 +101,8 @@ export const PROVIDERS = {
   "build-plan": { prefix: "BUILD_PLAN", devnet: buildPlanDevnet, mainnet: buildPlanMainnet },
   research: { prefix: "RESEARCH", devnet: researchDevnet, mainnet: researchMainnet },
   "cost-estimate": { prefix: "COST_ESTIMATE", devnet: costEstimateDevnet, mainnet: costEstimateMainnet },
-  // Ported from Reddi-REDD (13 Dec 2026). Devnet on a free model; mainnet on Claude Haiku 5.5, priced at its list rate
-  // ($0.10/$0.50 per million, read 14 Dec 2026) x 1.30 under Nissan's rule for paid upstreams.
+  // Ported from Reddi-REDD (13 Dec 2026). Devnet on a free model; mainnet on Claude Sonnet 5.5 (Nissan's choice, 14 Dec 2026),
+  // priced at its list rate ($2/$10 per million, read 14 Dec 2026) x 1.30 under Nissan's rule for paid upstreams.
   "token-market": { prefix: "TOKEN_MARKET", devnet: tokenMarketDevnet, mainnet: tokenMarketMainnet, freeModelOnDevnet: true },
   "token-liquidity": { prefix: "TOKEN_LIQUIDITY", devnet: tokenLiquidityDevnet, mainnet: tokenLiquidityMainnet, freeModelOnDevnet: true },
   "token-safety": { prefix: "TOKEN_SAFETY", devnet: tokenSafetyDevnet, mainnet: tokenSafetyMainnet, freeModelOnDevnet: true },

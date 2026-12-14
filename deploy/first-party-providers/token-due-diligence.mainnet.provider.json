@@ -4,7 +4,7 @@
   "network": "solana-mainnet-beta",
   "wallet": "REPLACE_WITH_THE_TOKEN_DUE_DILIGENCE_WALLET",
   "publicUrl": "https://REPLACE_WITH_THE_TOKEN_DUE_DILIGENCE_ADDRESS",
-  "model": "claude-haiku-5-5",
+  "model": "claude-sonnet-5-5",
   "upstream": {
     "provider": "anthropic",
     "apiKeyEnv": "ANTHROPIC_API_KEY",
@@ -14,8 +14,8 @@
   },
   "price": {
     "currency": "USDC",
-    "inputPerMillion": "0.13",
-    "outputPerMillion": "0.65",
+    "inputPerMillion": "2.6",
+    "outputPerMillion": "13",
     "maxOutputTokens": 12000
   },
   "capacity": {
