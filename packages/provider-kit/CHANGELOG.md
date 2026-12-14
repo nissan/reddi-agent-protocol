@@ -2,6 +2,12 @@
 
 All notable changes to this package are documented here. Dates are AEST.
 
+## Unreleased
+
+### Added
+
+- The Metaplex Agent Registry (#1468). `rap-provider agent-registry register|update|status --registry metaplex` lists the provider on the Metaplex Agent Registry beside the Solana Agent Registry. The asset the Solana Agent Registry made cannot be reused (its collection controls it; MPL Core refuses with `NoApprovals`), so `register` mints a Metaplex Core asset that the provider wallet owns and controls and registers it in the same transaction, about 0.0033 SOL (measured on devnet: 0.00334 SOL), and records it as `solanaAgentRegistry.metaplexAsset` (`RAP_METAPLEX_AGENT_ASSET` also sets it). The ADL and the served registration file then name both assets. `status` reports the link: the identity exists, the wallet owns and controls the asset, the ADL names it and the identity points at the served file. The same guards as the other registry apply (served file, SOL balance, `--mainnet` on mainnet, whose refusal now states the cost), and running again sends nothing twice; an asset the wallet controls but never registered is registered rather than minted again. New pinned dependencies: `@metaplex-foundation/mpl-agent-registry` 0.2.6, `@metaplex-foundation/mpl-core` 1.8.0 and `@metaplex-foundation/umi` 1.6.0 (with `umi-bundle-defaults` and `umi-web3js-adapters`), loaded only by this command.
+
 ## 0.9.0 — 2026-12-14
 
 ### Added

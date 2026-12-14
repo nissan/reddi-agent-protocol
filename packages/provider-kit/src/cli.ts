@@ -10,7 +10,7 @@
  *   rap-provider register [--config provider.json] [--dry-run]
  *   rap-provider status [--config provider.json]
  *   rap-provider adl [--config provider.json] [--json]
- *   rap-provider agent-registry register|update|status [--config provider.json] [--dry-run] [--mainnet]
+ *   rap-provider agent-registry register|update|status [--registry 8004-solana|metaplex] [--config provider.json] [--dry-run] [--mainnet]
  *   rap-provider test-page [--config provider.json] [--port 5173]
  */
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -27,7 +27,8 @@ import { mediaPriceText } from "./media-config.js";
 import { formatDoctor, runDoctor } from "./doctor.js";
 import { ADL_PATH, agentRegistrationUrl, providerAdl, providerAdlText, providerAgentRegistration } from "./adl.js";
 import { AGENT_REGISTRY_MIN_LAMPORTS, createAgentRegistryClient, type AgentRegistryClient } from "./agent-registry.js";
-import { AGENT_REGISTRATION_PATH, checkAgentRegistryLink } from "@redditech/agent-protocol/solana-agent-registry";
+import { METAPLEX_REGISTRY_MIN_LAMPORTS, createMetaplexRegistryClient, type MetaplexRegistryClient } from "./metaplex-registry.js";
+import { AGENT_REGISTRATION_PATH, SOLANA_AGENT_REGISTRIES, checkAgentRegistryLink } from "@redditech/agent-protocol/solana-agent-registry";
 import { expandHome, loadProviderKey } from "./keys.js";
 import { createWalletFile, defaultWalletPath, keyFileAddress, keyFileExposure, protectKeyFile, type WalletFs } from "./wallet.js";
 import { startProvider } from "./server.js";
@@ -63,6 +64,10 @@ Commands
            this wallet and record the asset in the config, so the ADL and the
            registry point at each other. update fixes a record that drifted;
            status checks the link. About 0.01 SOL; nothing is sent twice.
+           With --registry metaplex: the Metaplex Agent Registry instead.
+           register mints a Core asset this wallet owns and controls and
+           registers it (about 0.0033 SOL), and records it in the config
+           as solanaAgentRegistry.metaplexAsset.
   test-page Serve the starter test page on this machine (devnet only): your
            browser wallet opens a devnet Budget, pays your provider and checks
            each receipt. Needs budgets.enabled and the page's address in
@@ -86,6 +91,7 @@ Options
                      and send nothing.
   --mainnet          With agent-registry or token-account on mainnet: confirm
                      it may spend SOL.
+  --registry <name>  With agent-registry: 8004-solana (default) or metaplex.
   --port <number>    With test-page: the port to serve it on. Default: 5173
 
 Environment
@@ -105,6 +111,8 @@ export interface CliIo {
   fetchImpl?: ListingFetch;
   /** Replaced in tests. */
   agentRegistry?: (config: ProviderConfig, keypair?: import("@solana/web3.js").Keypair) => Promise<AgentRegistryClient>;
+  /** Replaced in tests. */
+  metaplexRegistry?: (config: ProviderConfig, keypair?: import("@solana/web3.js").Keypair) => Promise<MetaplexRegistryClient>;
   /** Asks a yes/no question and resolves with the answer. Without it, a command that must ask refuses unless --yes is passed. */
   ask?: (question: string) => Promise<string>;
   /** Replaced in tests: the platform and the programs that set Windows file permissions. */
@@ -557,10 +565,10 @@ async function servedRegistration(config: ProviderConfig, io: CliIo, expected: u
 }
 
 /** Records the asset in the config file, keeping everything else as it was. */
-function recordAsset(path: string, asset: string): void {
+function recordAsset(path: string, asset: string, field: "asset" | "metaplexAsset" = "asset"): void {
   const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
   const current = raw.solanaAgentRegistry && typeof raw.solanaAgentRegistry === "object" ? (raw.solanaAgentRegistry as Record<string, unknown>) : {};
-  raw.solanaAgentRegistry = { ...current, asset };
+  raw.solanaAgentRegistry = { ...current, [field]: asset };
   writeFileSync(path, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
 }
 
@@ -570,6 +578,11 @@ async function runAgentRegistry(args: string[], io: CliIo): Promise<number> {
     io.err('agent-registry needs one of: register, update, status.');
     return 1;
   }
+  const registryName = option(args, "--registry") ?? "8004-solana";
+  if (registryName !== "8004-solana" && registryName !== "metaplex") {
+    io.err('--registry must be 8004-solana or metaplex.');
+    return 1;
+  }
   const config = loadConfig(args, io);
   if (!config) return 1;
   const path = option(args, "--config") ?? DEFAULT_CONFIG_FILE;
@@ -577,11 +590,11 @@ async function runAgentRegistry(args: string[], io: CliIo): Promise<number> {
   const uri = agentRegistrationUrl(config);
   const built = providerAgentRegistration(config);
   if (!built.ok) {
-    io.err(`This provider cannot be put on the Solana Agent Registry:\n${built.problems.map((p) => `  ${p}`).join("\n")}`);
+    io.err(`This provider cannot be put on ${registryName === "metaplex" ? "the Metaplex Agent Registry" : "the Solana Agent Registry"}:\n${built.problems.map((p) => `  ${p}`).join("\n")}`);
     return 1;
   }
   if (action !== "status" && !dryRun && config.network === "solana-mainnet-beta" && !args.includes("--mainnet")) {
-    io.err(`This spends mainnet SOL. Run with --dry-run first, then again with --mainnet to confirm. Nothing was sent.`);
+    io.err(`This spends mainnet SOL (about ${registryName === "metaplex" ? "0.0033" : sol(AGENT_REGISTRY_MIN_LAMPORTS)} SOL). Run with --dry-run first, then again with --mainnet to confirm. Nothing was sent.`);
     return 1;
   }
   const makeChain = io.chain ?? ((c: ProviderConfig) => createProviderChain(c.rpcUrl));
@@ -596,6 +609,7 @@ async function runAgentRegistry(args: string[], io: CliIo): Promise<number> {
     io.err(`rap-provider cannot sign: ${key.message}`);
     return 1;
   }
+  if (registryName === "metaplex") return runMetaplexRegistry(action, { config, path, dryRun, uri, file: built.file, keypair: key?.ok ? key.key.keypair : undefined }, io);
   let client: AgentRegistryClient;
   try {
     client = await (io.agentRegistry ?? createAgentRegistryClient)(config, key?.ok ? key.key.keypair : undefined);
@@ -726,6 +740,119 @@ async function runAgentRegistry(args: string[], io: CliIo): Promise<number> {
     io.err('The update did not confirm. Run "rap-provider agent-registry update" again.');
     return 1;
   }
+  return 0;
+}
+
+const METAPLEX = "Metaplex Agent Registry";
+
+/** `agent-registry ... --registry metaplex`, after the checks every registry shares. */
+async function runMetaplexRegistry(
+  action: "register" | "update" | "status",
+  ctx: { config: ProviderConfig; path: string; dryRun: boolean; uri: string; file: { name: string }; keypair?: import("@solana/web3.js").Keypair },
+  io: CliIo,
+): Promise<number> {
+  const { config, path, dryRun, uri, file } = ctx;
+  let client: MetaplexRegistryClient;
+  try {
+    client = await (io.metaplexRegistry ?? createMetaplexRegistryClient)(config, ctx.keypair);
+  } catch (error) {
+    io.err(`The ${METAPLEX} client could not start: ${error instanceof Error ? error.message : "unknown error"}`);
+    return 1;
+  }
+  const asset = config.solanaAgentRegistry.metaplexAsset;
+  const read = async (address: string) => client.load(address).catch(() => undefined);
+  const problemsOf = (agent: { owner: string; updateAuthority: string | null; identity: boolean; uri: string | null }, address: string) => {
+    const link = checkAgentRegistryLink(providerAdl(config), { asset: address, network: config.network, registry: "metaplex", identity: agent.identity, owner: agent.owner, updateAuthority: agent.updateAuthority });
+    return [...link.problems, ...(agent.identity && agent.uri !== uri ? [`registry side: ${address} points at ${agent.uri || "nothing"}, not ${uri}`] : [])];
+  };
+
+  if (action === "status") {
+    if (!asset) {
+      io.out(`${METAPLEX}: not registered. Run "rap-provider agent-registry register --registry metaplex".`);
+      return 1;
+    }
+    const agent = await read(asset);
+    if (agent === undefined) {
+      io.err(`${METAPLEX}: ${asset} could not be read.`);
+      return 1;
+    }
+    if (!agent) {
+      io.err(`${METAPLEX}: ${asset} does not exist on ${config.network}.`);
+      return 1;
+    }
+    const served = await servedRegistration(config, io, file);
+    const problems = [...problemsOf(agent, asset), ...(served.ok ? [] : [served.message])];
+    if (problems.length) {
+      io.out(`${METAPLEX}: ${asset} is NOT linked:\n${problems.map((p) => `  ${p}`).join("\n")}`);
+      return 1;
+    }
+    io.out(`${METAPLEX}: linked. ${asset} on ${config.network} has an agent identity pointing at ${uri}, this wallet owns and controls it, and the ADL names it.`);
+    return 0;
+  }
+
+  // register and update: both finish an asset this wallet already has before minting another.
+  let existing: Awaited<ReturnType<MetaplexRegistryClient["load"]>> | undefined;
+  if (asset) {
+    existing = await read(asset);
+    if (existing === undefined) {
+      io.err(`${asset} could not be read. Nothing was sent.`);
+      return 1;
+    }
+  }
+  if (action === "update" && !existing) {
+    io.err(asset ? `${asset} does not exist on ${config.network}. Run "rap-provider agent-registry register --registry metaplex". Nothing was sent.` : `This provider is not on the ${METAPLEX} yet. Run "rap-provider agent-registry register --registry metaplex".`);
+    return 1;
+  }
+  if (existing && (existing.owner !== config.wallet || existing.updateAuthority !== config.wallet)) {
+    io.err(`${asset} is not owned and controlled by this wallet (owner ${existing.owner}, update authority ${existing.updateAuthority ?? "not an address"}). Nothing was sent.`);
+    return 1;
+  }
+  if (existing?.identity) {
+    if (existing.uri !== uri) {
+      io.err(`${asset} points at ${existing.uri || "nothing"}, not ${uri}. This kit version cannot change a Metaplex registration's address. Nothing was sent.`);
+      return 1;
+    }
+    io.out(`Already on the ${METAPLEX} as ${asset}. Nothing was sent. Run "rap-provider agent-registry status --registry metaplex" to check the link.`);
+    return 0;
+  }
+  const served = await servedRegistration(config, io, file);
+  if (!served.ok) {
+    io.err(`${served.message} Nothing was sent.`);
+    return 1;
+  }
+  const balance = await client.balanceLamports(config.wallet).catch(() => undefined);
+  if (balance === undefined) {
+    io.err("The wallet's SOL balance could not be read. Nothing was sent.");
+    return 1;
+  }
+  if (balance < METAPLEX_REGISTRY_MIN_LAMPORTS) {
+    io.err(`Registering needs at least ${sol(METAPLEX_REGISTRY_MIN_LAMPORTS)} SOL in ${config.wallet}; it holds ${sol(balance)} SOL. Nothing was sent.`);
+    return 1;
+  }
+  const plan = existing ? { registerExisting: asset } : { mintCoreAsset: { name: file.name, owner: config.wallet, updateAuthority: config.wallet } };
+  if (dryRun) {
+    io.out(JSON.stringify({ dryRun: true, network: config.network, registry: `${METAPLEX} (${SOLANA_AGENT_REGISTRIES.metaplex.programs[config.network]})`, uri, ...plan, costAboutSol: "0.0033" }, null, 2));
+    io.out("Dry run: nothing was signed or sent.");
+    return 0;
+  }
+  const before = balance;
+  try {
+    if (existing && asset) {
+      io.out(`Registering ${asset} on the ${METAPLEX} (${config.network}).`);
+      io.out(`Registered ${asset} (transaction ${await client.register(asset, uri)}).`);
+    } else {
+      io.out(`Minting a Core asset this wallet owns and registering it on the ${METAPLEX} (${config.network}): about 0.0033 SOL from ${config.wallet}.`);
+      const made = await client.mintAndRegister(file.name, uri);
+      recordAsset(path, made.asset, "metaplexAsset");
+      io.out(`Registered ${made.asset} (transaction ${made.signature}). Recorded it in ${path} as solanaAgentRegistry.metaplexAsset.`);
+    }
+  } catch {
+    io.err(`The registration did not confirm. Run "rap-provider agent-registry ${action} --registry metaplex" again; the mint and the registration are one transaction, so nothing is left half done.`);
+    return 1;
+  }
+  const after = await client.balanceLamports(config.wallet).catch(() => undefined);
+  if (after !== undefined) io.out(`It cost ${sol(before - after)} SOL.`);
+  io.out(`Next: restart or redeploy the provider so its ADL names the asset (on a host that does not read ${path}, set RAP_METAPLEX_AGENT_ASSET), run "rap-provider register" to send the listing again, then "rap-provider agent-registry status --registry metaplex".`);
   return 0;
 }
 

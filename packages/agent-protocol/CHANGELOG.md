@@ -2,6 +2,12 @@
 
 All notable changes to this package are documented here. Dates are AEST.
 
+## Unreleased
+
+### Added
+
+- The link rule for the Metaplex Agent Registry (#1468). The Metaplex registry has no agent wallet, so `checkAgentRegistryLink` (and `checkAgentRegistryLinks`) on a record with `registry: "metaplex"` reads three new optional record fields, `identity`, `owner` and `updateAuthority`: the link holds only when the identity account exists and the asset's owner and update authority are both the ADL's `payTo`, and each failing side is named. 8004-solana records are checked as before.
+
 ## 0.7.0 — 2026-12-14
 
 ### Added

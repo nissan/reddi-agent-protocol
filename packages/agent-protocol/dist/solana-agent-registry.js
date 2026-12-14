@@ -204,7 +204,11 @@ export function buildAgentRegistrationFile(doc, options) {
 /**
  * Whether a provider's ADL and a registry record point at each other: the
  * ADL pays on the record's network, names the asset on that network's
- * registry, and the record's agent wallet is the ADL's `payTo`.
+ * registry, and the registry side belongs to the ADL's `payTo`. On
+ * 8004-solana that is the record's agent wallet. On Metaplex it is the agent
+ * identity account existing, with the asset's owner and update authority both
+ * the `payTo`. (Whether the record points at the provider's own registration
+ * file is for the caller, which knows where that file is served.)
  */
 export function checkAgentRegistryLink(doc, record) {
     const read = providerTermsFromAdl(doc);
@@ -218,7 +222,17 @@ export function checkAgentRegistryLink(doc, record) {
     if (!adlAgentRegistrations(doc).some((r) => r.agentId === record.asset && r.agentRegistry === registry)) {
         problems.push(`ADL side: extensions.identity.registrations does not name ${record.asset} on ${registry}`);
     }
-    if (!record.agentWallet)
+    if ((record.registry ?? DEFAULT_SOLANA_AGENT_REGISTRY) === "metaplex") {
+        if (record.identity !== true)
+            problems.push(`registry side: ${record.asset} has no Metaplex agent identity`);
+        for (const [label, value] of [["owner", record.owner], ["update authority", record.updateAuthority]]) {
+            if (!value)
+                problems.push(`registry side: ${record.asset} has no ${label}; it must be the ADL payTo ${terms.payTo}`);
+            else if (value !== terms.payTo)
+                problems.push(`registry side: ${record.asset} has ${label} ${value}, not the ADL payTo ${terms.payTo}`);
+        }
+    }
+    else if (!record.agentWallet)
         problems.push(`registry side: ${record.asset} has no agent wallet; it must be the ADL payTo ${terms.payTo}`);
     else if (record.agentWallet !== terms.payTo)
         problems.push(`registry side: ${record.asset} has agent wallet ${record.agentWallet}, not the ADL payTo ${terms.payTo}`);
