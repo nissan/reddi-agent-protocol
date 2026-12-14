@@ -294,9 +294,10 @@ export function createMediaDesk(options: MediaDeskOptions): MediaDesk {
     return { job: { kind: "video", prompt, seconds }, worstUnits: videoWorstUnits(seconds) };
   }
 
-  /** Measures what the adapter returned and keeps the files. Throws with the reason when the result cannot be sold. */
+  // A frame-count model's clip runs one frame past its asked length (see videoLengthLimit).
   const adapterFps = media.adapter.type === "comfyui" || media.adapter.type === "rgpu" ? media.adapter.fps : undefined;
   const lengthLimit = media.kind === "video" ? videoLengthLimit(limits.maxSeconds, adapterFps) : limits.maxSeconds * LENGTH_TOLERANCE;
+  /** Measures what the adapter returned and keeps the files. Throws with the reason when the result cannot be sold. */
   function accept(task: MediaTask, job: CheckedJob, results: Uint8Array[]): void {
     if (!Array.isArray(results) || results.length === 0) throw new Error("the model returned no file");
     const wanted = job.kind === "image" ? job.count : 1;
