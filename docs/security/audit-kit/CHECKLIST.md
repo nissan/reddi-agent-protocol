@@ -8,6 +8,10 @@ report. An item marked Not verified counts as a gap in the Go/No-go rubric.
 Items marked **[gate]** are launch gates: the release is NO-GO until each one
 passes, whatever the finding counts say.
 
+## Shared Solana assurance (S1 and S7)
+
+- [ ] Attach the [18-property candidate report](solana/README.md) for the exact build under review. Resolve pending scope decisions, inspect evidence for both channels and record human approval for exclusions. Carry unresolved IDs into the release decision.
+
 ## S1 On-chain program (`programs/pinocchio-escrow`, V1 default build)
 
 ### Build and deployment integrity
