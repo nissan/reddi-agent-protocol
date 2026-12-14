@@ -108,9 +108,10 @@ const DEVNET_RPC_URL = "https://api.devnet.solana.com";
 /**
  * The least output room a devnet due-diligence call may ask for. The free devnet model reasons before it writes: on
  * 13 Dec 2026 a call with max_tokens 8000 cut every specialist off mid-answer and was charged for an empty brief,
- * and the same call with 24000 used 17,890 and returned 16 checked findings. A smaller ask is refused uncharged.
+ * and the same call with 24000 used 17,890 and returned 16 checked findings. On 14 Dec 2026 a 24000 call still cut
+ * the market analyst off at its 6,720 share, so the floor is 32000 (each analyst 8,960). A smaller ask is refused uncharged.
  */
-export const DEVNET_DUE_DILIGENCE_MIN_MAX_TOKENS = 24_000;
+export const DEVNET_DUE_DILIGENCE_MIN_MAX_TOKENS = 32_000;
 
 /** A slot's block time in ms, from the RPC. Throws when the slot has none, so the call is refused rather than priced on a guess. */
 export function rpcBlockTime(rpcUrl: string, fetchImpl: typeof fetch = fetch) {
