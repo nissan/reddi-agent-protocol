@@ -24,7 +24,11 @@ export const ROLES = ["market", "liquidity", "safety"] as const satisfies readon
 export type PromptName = Role | "composer";
 export type Prompts = Record<PromptName, string>;
 
-/** Share of the call's output limit each model call may use. They sum to 1. */
+/**
+ * Share of the call's output limit each model call may use. They sum to 1. The composer runs last and also gets
+ * whatever the three specialists left unused (sixth devnet run, 14 Dec 2026: the composer was cut off at its
+ * 3,840 share of 24,000 while the whole call had used 14,780).
+ */
 const OUTPUT_SHARE: Record<PromptName, number> = { market: 0.28, liquidity: 0.28, safety: 0.28, composer: 0.16 };
 /** The least output a model call needs to return usable JSON. */
 export const MIN_OUTPUT_TOKENS_PER_CALL = 300;
@@ -215,13 +219,15 @@ export function createTokenDueDiligenceUpstream(options: TokenDueDiligenceOption
         const left = (name === "composer" ? deadlineMs : deadlineMs * SPECIALIST_DEADLINE_SHARE) - (now() - started);
         if (left <= 1_000) throw new UpstreamError("no time left for this call");
         const messages = [{ role: "system", content: options.prompts[name] }, { role: "user", content }];
+        const share = Math.floor(request.max_tokens * OUTPUT_SHARE[name]);
+        const outputLimit = (n: PromptName) => (n === "composer" ? Math.max(share, request.max_tokens - calls.reduce((t, c) => t + c.outputTokens, 0)) : share);
         let timer: ReturnType<typeof setTimeout> | undefined;
         const expired = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new UpstreamError("the model did not answer in time")), left);
         });
         try {
           const body = await Promise.race([
-            options.model.createChatCompletion({ model: request.model, messages, temperature: 0, max_tokens: Math.floor(request.max_tokens * OUTPUT_SHARE[name]), ...(request.caller ? { caller: request.caller } : {}) }),
+            options.model.createChatCompletion({ model: request.model, messages, temperature: 0, max_tokens: outputLimit(name), ...(request.caller ? { caller: request.caller } : {}) }),
             expired,
           ]);
           const call = readCompletion(body, messages.map((m) => m.content).join(""));
