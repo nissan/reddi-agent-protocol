@@ -111,6 +111,30 @@ test("the evidence packs carry each figure with its source, and ignore look-alik
   for (const role of ["market", "liquidity", "safety"] as const) for (const o of e.packs[role].observations) assert.equal(o.mint, MINT);
 });
 
+test("a pool whose price disagrees with Jupiter's is set aside from every pool figure", async () => {
+  // Shaped like the fifth devnet run: a pool priced the token about 4,900x Jupiter's price and reported the largest reserve.
+  const spoof = { chainId: "solana", dexId: "meteora", pairAddress: "HytGMpgATNyqF2pH1rvZ3JsK3EFneSSb66cTPRLs1va5", baseToken: { address: MINT, symbol: "ACME" }, quoteToken: { address: "MMfake11111111111111111111111111111111111111", symbol: "MM" }, priceUsd: "2068.5", txns: { h24: { buys: 3, sells: 1 } }, volume: { h24: 5800000 }, priceChange: { h24: 0 }, liquidity: { usd: 7674450 }, fdv: 517125000000, marketCap: 209332200000 };
+  // A quote-side pool whose implied price (priceUsd / priceNative) is far too low.
+  const cheapQuote = { chainId: "solana", dexId: "orca", pairAddress: "CheapQuote111111111111111111111111111111111", baseToken: { address: SOL, symbol: "SOL" }, quoteToken: { address: MINT, symbol: "ACME" }, priceUsd: "140", priceNative: "35000", liquidity: { usd: 900000 }, volume: { h24: 400000 } };
+  // A fair quote-side pool (140 / 331.7 = 0.422) still counts.
+  const fairQuote = { chainId: "solana", dexId: "orca", pairAddress: "FairQuote1111111111111111111111111111111111", baseToken: { address: SOL, symbol: "SOL" }, quoteToken: { address: MINT, symbol: "ACME" }, priceUsd: "140", priceNative: "331.7", liquidity: { usd: 100000 }, volume: { h24: 1000 } };
+  const e = await gatherEvidence(MINT, sources({ dex: response("dexscreener", "/token-pairs/v1/solana/{mint}", [spoof, cheapQuote, fairQuote, ...BODIES.dex]) }));
+  const by = (role: "market" | "liquidity" | "safety", metric: string) => e.packs[role].observations.filter((o) => o.metric === metric);
+  assert.equal(by("market", "market_cap")[0]!.value, 42110000);
+  assert.equal(by("market", "fully_diluted_valuation")[0]!.value, 168440000);
+  assert.equal(by("market", "volume_24h")[0]!.value, 1081500);
+  assert.equal(by("liquidity", "pools_returned")[0]!.value, 3);
+  assert.equal(by("liquidity", "pools_reserve_sum")[0]!.value, 1842000);
+  assert.ok(!by("liquidity", "pool_reserve").some((o) => o.poolAddress === spoof.pairAddress || o.poolAddress === cheapQuote.pairAddress));
+  const aside = by("liquidity", "pools_set_aside")[0]!;
+  assert.equal(aside.value, 2);
+  assert.equal(aside, e.packs.liquidity.observations.at(-1));
+  // Without a Jupiter price there is nothing to check against: every pool counts, and nothing is set aside.
+  const unchecked = await gatherEvidence(MINT, sources({ price: response("jupiter", "/price/v3", null, 429), dex: response("dexscreener", "/token-pairs/v1/solana/{mint}", [spoof, ...BODIES.dex]) }));
+  assert.equal(unchecked.packs.market.observations.find((o) => o.metric === "market_cap")!.value, 209332200000);
+  assert.ok(!unchecked.packs.liquidity.observations.some((o) => o.metric === "pools_set_aside"));
+});
+
 test("a figure a source did not give is recorded as not available with the reason, never guessed", async () => {
   const e = await gatherEvidence(MINT, sources({ price: response("jupiter", "/price/v3", null, 429), largest: response("solana-rpc", "getTokenLargestAccounts", null, 0), account: response("solana-rpc", "getAccountInfo", null, 0) }));
   const price = e.packs.market.observations.find((o) => o.metric === "price")!;

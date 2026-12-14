@@ -15,6 +15,13 @@ const TOKEN_PROGRAMS: Record<string, string> = {
 /** How many pools the liquidity pack describes one by one. The rest count in the totals only. */
 export const POOLS_DETAILED = 5;
 
+/**
+ * A pool whose price for this token is more than this factor away from Jupiter's price is set aside from
+ * every pool figure. Fifth devnet run (14 Dec 2026): a JUP pool priced JUP near 988 USD against Jupiter's
+ * 0.20 and reported the largest reserve, so the market cap read 3.28 trillion USD from it.
+ */
+export const POOL_PRICE_FACTOR = 2;
+
 const ok = (r: SourceResponse) => r.status === 200 && r.body !== null && r.body !== undefined;
 const why = (r: SourceResponse) => `${SOURCE_LABEL[r.source]} did not answer (${r.error ?? `HTTP ${r.status}`}).`;
 const num = (v: unknown): number | null => {
@@ -31,6 +38,7 @@ interface DexPair {
   baseToken?: { address?: string; symbol?: string; name?: string };
   quoteToken?: { address?: string; symbol?: string; name?: string };
   priceUsd?: unknown;
+  priceNative?: unknown;
   txns?: { h24?: { buys?: unknown; sells?: unknown } };
   volume?: { h24?: unknown };
   priceChange?: { h24?: unknown };
@@ -68,6 +76,15 @@ export function readMint(r: SourceResponse): MintLookup {
   if (!program || parsed?.type !== "mint" || !parsed.info) return { state: "not_a_mint" };
   const authority = (v: unknown) => (typeof v === "string" && v ? v : null);
   return { state: "mint", info: { program, mintAuthority: authority(parsed.info.mintAuthority), freezeAuthority: authority(parsed.info.freezeAuthority) } };
+}
+
+/** The pool's USD price for this token: priceUsd is the base token's, so on the quote side it is priceUsd / priceNative. */
+function poolPriceOfToken(p: DexPair, side: "base" | "quote"): number | null {
+  const usd = num(p.priceUsd);
+  if (usd === null) return null;
+  if (side === "base") return usd;
+  const native = num(p.priceNative);
+  return native === null || native <= 0 ? null : usd / native;
 }
 
 export interface Evidence {
@@ -139,12 +156,21 @@ export async function gatherEvidence(mint: string, sources: TokenSources): Promi
   const tokenIndex = tokenRows.findIndex((row) => row?.id === mint);
   const tokenRow = tokenIndex >= 0 ? tokenRows[tokenIndex] : undefined;
   const allPairs = ok(dex) && Array.isArray(dex.body) ? (dex.body as DexPair[]) : [];
-  const pairs = allPairs
-    .map((p, index) => ({ p, index, side: p?.baseToken?.address === mint ? ("base" as const) : p?.quoteToken?.address === mint ? ("quote" as const) : undefined, reserve: num(p?.liquidity?.usd) }))
-    .filter((x): x is typeof x & { side: "base" | "quote" } => x.side !== undefined && typeof x.p.pairAddress === "string")
-    .sort((a, b) => (b.reserve ?? -1) - (a.reserve ?? -1));
-  const deepestBase = pairs.find((x) => x.side === "base");
   const priceRow = ok(price) ? (price.body as Record<string, { usdPrice?: unknown; priceChange24h?: unknown } | undefined>)[mint] : undefined;
+  const jupiterPrice = num(priceRow?.usdPrice);
+  const matched = allPairs
+    .map((p, index) => ({ p, index, side: p?.baseToken?.address === mint ? ("base" as const) : p?.quoteToken?.address === mint ? ("quote" as const) : undefined, reserve: num(p?.liquidity?.usd) }))
+    .filter((x): x is typeof x & { side: "base" | "quote" } => x.side !== undefined && typeof x.p.pairAddress === "string");
+  // Anyone can open a pool at any price and report any reserve, so a pool counts only when its price for this
+  // token agrees with Jupiter's. Without a Jupiter price there is nothing to check against and every pool counts.
+  const offPrice = matched.filter((x) => {
+    if (jupiterPrice === null || jupiterPrice <= 0) return false;
+    const poolPrice = poolPriceOfToken(x.p, x.side);
+    if (poolPrice === null) return false;
+    return poolPrice <= 0 || poolPrice / jupiterPrice > POOL_PRICE_FACTOR || jupiterPrice / poolPrice > POOL_PRICE_FACTOR;
+  });
+  const pairs = matched.filter((x) => !offPrice.includes(x)).sort((a, b) => (b.reserve ?? -1) - (a.reserve ?? -1));
+  const deepestBase = pairs.find((x) => x.side === "base");
 
   const ownSide = deepestBase?.p.baseToken ?? pairs[0]?.p.quoteToken;
   const asset: Asset = {
@@ -198,6 +224,10 @@ export async function gatherEvidence(mint: string, sources: TokenSources): Promi
         l.read("pool_price_24h_change", "percent", dex, `/${index}/priceChange/h24`, num(p.priceChange?.h24) ?? undefined, { pool, note: `${label}: 24-hour price change in the pool.` });
       }
     }
+  }
+  if (offPrice.length) {
+    // Last in the pack so the earlier IDs keep their numbers.
+    l.computed("pools_set_aside", "count", offPrice.length, `pools whose price for this token is more than ${POOL_PRICE_FACTOR}x away from Jupiter's price`, [], dex, "These pools are left out of every pool figure in this brief (volume, reserve, market cap, pool list). Their price does not match the token's market price, so their reserve and volume cannot be trusted.");
   }
 
   // ---- Safety ----
