@@ -300,9 +300,12 @@ export interface ProviderConfigFile {
    * set, the provider's ADL names it and the registration file it serves at
    * /.well-known/agent-registration.json lists it. `image` is an optional
    * https image URL for the registration file. `RAP_SOLANA_AGENT_ASSET` sets
-   * the asset without editing the file.
+   * the asset without editing the file. `metaplexAsset` is this provider's
+   * Metaplex Agent Registry asset, written by `rap-provider agent-registry
+   * register --registry metaplex` (`RAP_METAPLEX_AGENT_ASSET` sets it too); the
+   * ADL and the registration file list it beside the other one.
    */
-  solanaAgentRegistry?: { asset?: string; image?: string };
+  solanaAgentRegistry?: { asset?: string; image?: string; metaplexAsset?: string };
   /**
    * Browser pages allowed to call this provider (CORS). Off by default: no
    * origin is allowed, so only servers and agents can call it. List exact
@@ -342,8 +345,8 @@ export interface ProviderConfig {
   /** The app `register` lists in. An https origin. */
   appUrl: string;
   listingCapabilities: Record<string, unknown>;
-  /** This provider's Solana Agent Registry asset and image, when set. */
-  solanaAgentRegistry: { asset?: string; image?: string };
+  /** This provider's Solana Agent Registry asset and image, and its Metaplex Agent Registry asset, when set. */
+  solanaAgentRegistry: { asset?: string; image?: string; metaplexAsset?: string };
   systemPrompt?: string;
   rpcUrl: string;
   genesisHash?: string;
@@ -610,7 +613,13 @@ export function parseProviderConfig(file: unknown, env: Record<string, string | 
   if (agentAsset && !isAddress(agentAsset)) errors.push("solanaAgentRegistry.asset: must be a Solana address");
   const agentImage = text(agentRegistryRaw?.image);
   if (agentImage && serviceUrl(agentImage)?.protocol !== "https:") errors.push("solanaAgentRegistry.image: must be an https URL");
-  const solanaAgentRegistry = { ...(agentAsset && isAddress(agentAsset) ? { asset: agentAsset } : {}), ...(agentImage ? { image: agentImage } : {}) };
+  const metaplexAsset = text(env.RAP_METAPLEX_AGENT_ASSET) || text(agentRegistryRaw?.metaplexAsset);
+  if (metaplexAsset && !isAddress(metaplexAsset)) errors.push("solanaAgentRegistry.metaplexAsset: must be a Solana address");
+  const solanaAgentRegistry = {
+    ...(agentAsset && isAddress(agentAsset) ? { asset: agentAsset } : {}),
+    ...(agentImage ? { image: agentImage } : {}),
+    ...(metaplexAsset && isAddress(metaplexAsset) ? { metaplexAsset } : {}),
+  };
 
   const sessionsRaw = file.sessions === undefined ? {} : isRecord(file.sessions) ? file.sessions : undefined;
   if (!sessionsRaw) errors.push("sessions: must be an object");
