@@ -187,3 +187,29 @@ test("each provider takes its own Solana Agent Registry asset, never a project-w
   assert.equal(shared.provider.config.solanaAgentRegistry.asset, undefined);
   assert.match(refusal("script-writer", env("script-writer", { SCRIPT_WRITER_SOLANA_AGENT_ASSET: "not-an-address" })), /solanaAgentRegistry\.asset/);
 });
+
+test("each provider takes its own Metaplex agent asset and names both registries in its registration file", async () => {
+  const asset = wallet().address;
+  const metaplex = wallet().address;
+  const other = wallet().address;
+  const named = loadProvider(
+    "humaniser",
+    env("humaniser", { HUMANISER_SOLANA_AGENT_ASSET: asset, HUMANISER_METAPLEX_AGENT_ASSET: metaplex, RAP_METAPLEX_AGENT_ASSET: other }),
+    () => pool,
+  );
+  assert.ok(named.ok, named.ok ? "" : named.message);
+  assert.equal(named.provider.config.solanaAgentRegistry.asset, asset);
+  assert.equal(named.provider.config.solanaAgentRegistry.metaplexAsset, metaplex);
+  const response = await named.provider.handle(new Request("https://providers.example.com/humaniser/.well-known/agent-registration.json"));
+  assert.equal(response.status, 200);
+  const file = (await response.json()) as { registrations: { agentId: string; agentRegistry: string }[] };
+  assert.deepEqual(file.registrations.map((r) => r.agentId), [asset, metaplex]);
+  assert.match(file.registrations[1].agentRegistry, /:1DREGFgysWYxLnRnKQnwrxnJQeSMk2HmGaC6whw2B2p$/);
+  const shared = loadProvider("writing-style", env("writing-style", { RAP_METAPLEX_AGENT_ASSET: other }), () => pool);
+  assert.ok(shared.ok, shared.ok ? "" : shared.message);
+  assert.equal(shared.provider.config.solanaAgentRegistry.metaplexAsset, undefined);
+  assert.match(
+    refusal("script-writer", env("script-writer", { SCRIPT_WRITER_METAPLEX_AGENT_ASSET: "not-an-address" })),
+    /solanaAgentRegistry\.metaplexAsset/,
+  );
+});
