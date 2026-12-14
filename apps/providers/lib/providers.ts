@@ -24,6 +24,11 @@
  *   /.well-known/agent-registration.json name it. The kit's single
  *   RAP_SOLANA_AGENT_ASSET is ignored here: this project serves several
  *   providers and each has its own asset.
+ * - <NAME>_METAPLEX_AGENT_ASSET per provider, such as HUMANISER_METAPLEX_AGENT_ASSET:
+ *   its Core asset on the Metaplex Agent Registry (minted by `rap-provider
+ *   agent-registry register --registry metaplex` with the provider's own key),
+ *   so the ADL and registration file name both registries. The kit's single
+ *   RAP_METAPLEX_AGENT_ASSET is ignored here for the same reason.
  *
  * A provider that is not fully set up refuses calls with 503 and logs why; it
  * never starts with a placeholder or a missing secret.
@@ -118,15 +123,18 @@ export function loadProvider(name: ProviderName, env: Env, pool: () => PgPool | 
   // prompt and the records come from the environment and the database.
   const { keypairPath: _k, replayFile: _r, systemPromptFile: _s, ...reviewed } = reviewedConfig as ProviderConfigFile & Record<string, unknown>;
   const agentAsset = env[`${entry.prefix}_SOLANA_AGENT_ASSET`]?.trim();
+  const metaplexAsset = env[`${entry.prefix}_METAPLEX_AGENT_ASSET`]?.trim();
   const reviewedRegistry = (reviewed as { solanaAgentRegistry?: Record<string, unknown> }).solanaAgentRegistry;
   const file = {
     ...reviewed,
     wallet,
     publicUrl: `${base}/${name}`,
-    ...(agentAsset ? { solanaAgentRegistry: { ...reviewedRegistry, asset: agentAsset } } : {}),
+    ...(agentAsset || metaplexAsset
+      ? { solanaAgentRegistry: { ...reviewedRegistry, ...(agentAsset ? { asset: agentAsset } : {}), ...(metaplexAsset ? { metaplexAsset } : {}) } }
+      : {}),
   } as ProviderConfigFile;
   // One project, several providers: never let a project-wide asset name them all.
-  const { RAP_SOLANA_AGENT_ASSET: _shared, ...providerEnv } = env;
+  const { RAP_SOLANA_AGENT_ASSET: _shared, RAP_METAPLEX_AGENT_ASSET: _sharedMetaplex, ...providerEnv } = env;
   const bonusSettings = launchBonusSettings(env);
   if (!bonusSettings.ok && !bonusSettings.off) log?.({ event: "launch_bonus_settings_invalid", provider: name, reason: bonusSettings.message, alert: true });
   const bonus = launchBonusHooks({
