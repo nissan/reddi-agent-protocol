@@ -46,11 +46,13 @@ export function budgetTerms(config: ProviderConfig): AdlBudgetTerms | undefined 
   };
 }
 
-/** The provider's ADL v0.3 document. It names the provider's Solana Agent Registry asset, when one is set. */
+/** The provider's ADL v0.3 document. It names the provider's agent registry assets (Solana Agent Registry, Metaplex), when set. */
 export function providerAdl(config: ProviderConfig): AdlDocument {
-  const document = baseProviderAdl(config);
-  const asset = config.solanaAgentRegistry.asset;
-  return asset ? withAdlAgentRegistration(document, config.network, asset) : document;
+  let document = baseProviderAdl(config);
+  const { asset, metaplexAsset } = config.solanaAgentRegistry;
+  if (asset) document = withAdlAgentRegistration(document, config.network, asset);
+  if (metaplexAsset) document = withAdlAgentRegistration(document, config.network, metaplexAsset, "metaplex");
+  return document;
 }
 
 /**
