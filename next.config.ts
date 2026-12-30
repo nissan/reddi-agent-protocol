@@ -54,8 +54,24 @@ if (buildAllowUnsafeEscrowOverride) {
   buildEnv.NEXT_PUBLIC_BUILD_ALLOW_UNSAFE_ESCROW_OVERRIDE = buildAllowUnsafeEscrowOverride;
 }
 
+/**
+ * Optional peers of @privy-io/react-auth (the Budget page's sign-in wallet)
+ * that RAP never uses: Farcaster mini apps, Abstract and EVM smart wallets.
+ * Privy imports them lazily; without this the webpack dev server (the e2e
+ * lanes) fails to resolve them.
+ */
+const UNUSED_PRIVY_PEERS = ["@farcaster/mini-app-solana", "@abstract-foundation/agw-client", "permissionless"];
+
 const nextConfig: NextConfig = {
   allowedDevOrigins: ["localhost", "127.0.0.1"],
+  webpack(config) {
+    config.resolve ??= {};
+    config.resolve.alias = { ...(config.resolve.alias ?? {}), ...Object.fromEntries(UNUSED_PRIVY_PEERS.map((name) => [name, false])) };
+    return config;
+  },
+  turbopack: {
+    resolveAlias: Object.fromEntries(UNUSED_PRIVY_PEERS.map((name) => [name, "./lib/empty-module.ts"])),
+  },
   ...(Object.keys(buildEnv).length ? { env: buildEnv } : {}),
   // Pages that need the legacy API routes go to their replacements where those routes are off.
   async redirects() {
