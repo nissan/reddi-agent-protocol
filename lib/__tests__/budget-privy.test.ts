@@ -1,6 +1,5 @@
-import { cardFundingDestination, privyBudgetConfig, SOLANA_CAIP2 } from "@/lib/budget/privy";
+import { cardFundingDestination, privyBudgetConfig, SOL_MINT, SOLANA_CAIP2 } from "@/lib/budget/privy";
 
-const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const WALLET = "79ptKGKeomRRVvXowkghyH8iykDuMXRLvaQNCsG2Ppwi";
 
 describe("privyBudgetConfig", () => {
@@ -29,14 +28,13 @@ describe("cardFundingDestination", () => {
   const on = { appId: "cm4xyz0abc123def", cardFunding: true };
   const off = { appId: "cm4xyz0abc123def", cardFunding: false };
 
-  it("buys the Budget's token on mainnet for the sign-in wallet", () => {
-    expect(cardFundingDestination(on, WALLET, USDC)).toEqual({ address: WALLET, chain: SOLANA_CAIP2.mainnet, asset: USDC });
+  it("buys SOL on mainnet for the sign-in wallet", () => {
+    expect(cardFundingDestination(on, WALLET)).toEqual({ address: WALLET, chain: SOLANA_CAIP2.mainnet, asset: SOL_MINT });
   });
 
-  it("is null when card funding is off, there is no wallet, or the token has no mint", () => {
-    expect(cardFundingDestination(off, WALLET, USDC)).toBeNull();
-    expect(cardFundingDestination(null, WALLET, USDC)).toBeNull();
-    expect(cardFundingDestination(on, null, USDC)).toBeNull();
-    expect(cardFundingDestination(on, WALLET, null)).toBeNull();
+  it("is null when card funding is off or there is no wallet", () => {
+    expect(cardFundingDestination(off, WALLET)).toBeNull();
+    expect(cardFundingDestination(null, WALLET)).toBeNull();
+    expect(cardFundingDestination(on, null)).toBeNull();
   });
 });

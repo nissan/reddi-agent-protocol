@@ -863,7 +863,7 @@ export default function BudgetConsole() {
                 </button>
                 <span className="text-sm text-gray-400">With your wallet set to {NETWORK_LABEL}, it signs twice: a message that lets the RAP relay spend for your agent, then the lock.</span>
               </div>
-              {PRIVY ? <PrivyWallet config={PRIVY} mainnet={MAINNET} mint={t?.mint ?? null} amount={total} token={token} /> : null}
+              {PRIVY ? <PrivyWallet config={PRIVY} mainnet={MAINNET} mint={t?.mint ?? null} token={token} /> : null}
               {offer.qr ? (
                 <div className="space-y-3" data-testid="budget-phone">
                   {!phone ? (

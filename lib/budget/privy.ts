@@ -9,7 +9,9 @@
  * transaction checks before anything is signed.
  *
  * Off unless the build has `NEXT_PUBLIC_PRIVY_APP_ID`. Paying by card
- * (Privy's funding flow: MoonPay for AUD, Stripe for USD and EUR) is a
+ * (Privy's funding flow: MoonPay for AUD, Stripe for USD and EUR) buys
+ * SOL, and the page swaps what is not needed for fees into the Budget's
+ * token with Jupiter. It is a
  * second switch, `NEXT_PUBLIC_BUDGET_CARD_FUNDING=on`, and only ever on the
  * mainnet build: card on-ramps sell real tokens and have no devnet.
  */
@@ -42,17 +44,21 @@ export const SOLANA_CAIP2 = {
   devnet: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
 } as const;
 
+/** Native SOL as Privy's funding flow and Jupiter name it. */
+export const SOL_MINT = "So11111111111111111111111111111111111111112";
+
 /**
- * What the card flow is asked to buy: the Budget's token on mainnet, sent
- * to the sign-in wallet. Null when card funding is off or the token has no
- * mint (SOL is bought as the chain's native asset, which the page does not
- * offer by card yet).
+ * What the card flow is asked to buy: SOL on mainnet, sent to the sign-in
+ * wallet (owner decision, 30 Dec 2026). Opening a Budget needs SOL for the
+ * network fee and the Budget account's deposit, which a wallet filled with
+ * USDC alone would not have; the page then swaps the SOL it does not need
+ * into the Budget's token (lib/budget/card-swap.ts). Null when card funding
+ * is off or there is no wallet.
  */
 export function cardFundingDestination(
   config: PrivyBudgetConfig | null,
   wallet: string | null,
-  mint: string | null,
 ): { address: string; chain: `${string}:${string}`; asset: string } | null {
-  if (!config?.cardFunding || !wallet || !mint) return null;
-  return { address: wallet, chain: SOLANA_CAIP2.mainnet, asset: mint };
+  if (!config?.cardFunding || !wallet) return null;
+  return { address: wallet, chain: SOLANA_CAIP2.mainnet, asset: SOL_MINT };
 }

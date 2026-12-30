@@ -17,8 +17,10 @@ import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
 import { registerWallet } from "@wallet-standard/wallet";
 import type { Wallet } from "@wallet-standard/base";
 import { useWallet } from "@solana/wallet-adapter-react";
+import { Connection, VersionedTransaction } from "@solana/web3.js";
 import { getNetworkProfile } from "@/lib/config/network";
-import { cardFundingDestination, type PrivyBudgetConfig } from "@/lib/budget/privy";
+import { cardFundingDestination, SOL_MINT, type PrivyBudgetConfig } from "@/lib/budget/privy";
+import { checkSwapOrder, JUPITER_SWAP_API, swapLamports, swapOrderUrl, type SwapExecute, type SwapOrder } from "@/lib/budget/card-swap";
 
 /** The name the wallet adapter lists the sign-in wallet under. */
 export const SIGN_IN_WALLET_NAME = "Email or Google (Privy)";
@@ -67,11 +69,9 @@ function pinnedWallet(inner: Wallet, chain: Chain): Wallet {
 type Props = {
   config: PrivyBudgetConfig;
   mainnet: boolean;
-  /** The mint of the token the Budget form has picked, for "Add money by card". */
+  /** The mint of the token the Budget form has picked: card-bought SOL is swapped into it (null for SOL). */
   mint: string | null;
-  /** The amount the Budget form shows, offered as the card amount. */
-  amount: string;
-  /** The token's name, for the button. */
+  /** The token's name, for the buttons. */
   token: string;
 };
 
@@ -105,13 +105,14 @@ export default function PrivyWallet(props: Props) {
   );
 }
 
-function SignInWallet({ config, mint, amount, token, chain }: Props & { chain: Chain }) {
+function SignInWallet({ config, mint, token, chain }: Props & { chain: Chain }) {
   const { ready, authenticated, login, logout } = usePrivy();
   const { wallets: standard } = useStandardWallets();
   const { exportWallet } = useExportWallet();
   const { addFunds } = useAddFunds();
   const adapter = useWallet();
   const [note, setNote] = useState<string | null>(null);
+  const [swapping, setSwapping] = useState(false);
   const registered = useRef(false);
   const wanted = useRef(false);
 
@@ -140,7 +141,10 @@ function SignInWallet({ config, mint, amount, token, chain }: Props & { chain: C
   }, [authenticated, address, adapter]);
 
   const usingIt = adapter.connected && adapter.wallet?.adapter.name === SIGN_IN_WALLET_NAME;
-  const destination = cardFundingDestination(config, usingIt ? adapter.publicKey?.toBase58() ?? null : null, mint);
+  const wallet = usingIt ? adapter.publicKey?.toBase58() ?? null : null;
+  const destination = cardFundingDestination(config, wallet);
+  /** Card-bought SOL is swapped into the Budget's token unless the Budget is in SOL. */
+  const swapInto = destination && mint && mint !== SOL_MINT ? mint : null;
 
   async function start() {
     setNote(null);
@@ -152,14 +156,49 @@ function SignInWallet({ config, mint, amount, token, chain }: Props & { chain: C
     if (!destination) return;
     setNote(null);
     try {
-      const result = await addFunds({ destination, fiat: { defaultAmount: amount || undefined } });
+      const result = await addFunds({ destination, fiat: {} });
+      const next = swapInto ? ` Then press "Swap SOL to ${token}".` : " Then open the Budget below.";
+      setNote(result.status === "confirmed" ? `Your SOL has arrived.${next}` : `Payment sent. SOL usually arrives in a few minutes.${next}`);
+    } catch {
+      setNote("The card payment was not completed. RAP charged nothing.");
+    }
+  }
+
+  /** Swaps all but 0.015 SOL into the Budget's token: the wallet signs one Jupiter swap after the page checks it. */
+  async function swap() {
+    if (!wallet || !swapInto || !adapter.signTransaction) return;
+    setNote(null);
+    setSwapping(true);
+    try {
+      const network = getNetworkProfile();
+      const connection = new Connection(new URL(network.solana.rpcHttp, window.location.origin).toString(), "confirmed");
+      const lamports = swapLamports(BigInt(await connection.getBalance(adapter.publicKey!)));
+      if (lamports === null) {
+        setNote("There is not enough SOL to swap yet. If you just paid by card, wait a few minutes and try again.");
+        return;
+      }
+      const order = (await (await fetch(swapOrderUrl(wallet, lamports, swapInto))).json()) as SwapOrder;
+      const wrong = checkSwapOrder(order, { wallet, lamports });
+      if (wrong) {
+        setNote(`${wrong} Nothing was signed.`);
+        return;
+      }
+      const signed = await adapter.signTransaction(VersionedTransaction.deserialize(Buffer.from(order.transaction!, "base64")));
+      const executed = await fetch(`${JUPITER_SWAP_API}/execute`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signedTransaction: Buffer.from(signed.serialize()).toString("base64"), requestId: order.requestId }),
+      });
+      const result = (await executed.json()) as SwapExecute;
       setNote(
-        result.status === "confirmed"
-          ? `Your ${token} has arrived. Open the Budget below.`
-          : `Payment sent. ${token} usually arrives in a few minutes; open the Budget once it shows in your wallet.`,
+        result.status === "Success"
+          ? `Swapped. Your ${token} is in your wallet: open the Budget below.`
+          : `The swap did not go through${result.code !== undefined ? ` (Jupiter code ${result.code})` : ""}. Your SOL is still in your wallet; try again.`,
       );
     } catch {
-      setNote("The card payment was not completed. Nothing was charged by RAP.");
+      setNote("The swap was not completed. Your SOL is still in your wallet.");
+    } finally {
+      setSwapping(false);
     }
   }
 
@@ -185,7 +224,12 @@ function SignInWallet({ config, mint, amount, token, chain }: Props & { chain: C
           <span>Signed in. Your wallet: <code className="font-mono">{adapter.publicKey?.toBase58()}</code></span>
           {destination ? (
             <button type="button" onClick={payByCard} className="rounded-xl bg-brand-green px-4 py-2 font-semibold text-black" data-testid="budget-privy-card">
-              Add {token} by card
+              Add money by card
+            </button>
+          ) : null}
+          {swapInto ? (
+            <button type="button" onClick={() => void swap()} disabled={swapping} className="rounded-xl border border-brand-green/60 px-4 py-2 font-semibold text-white" data-testid="budget-privy-swap">
+              {swapping ? "Swapping…" : `Swap SOL to ${token}`}
             </button>
           ) : null}
           <button type="button" onClick={() => void exportWallet({ address: adapter.publicKey!.toBase58() })} className="underline">
