@@ -105,6 +105,8 @@ export default function PrivyWallet(props: Props) {
   );
 }
 
+const WANT_KEY = "rap-budget-privy-connect";
+
 function SignInWallet({ config, mint, token, chain }: Props & { chain: Chain }) {
   const { ready, authenticated, login, logout } = usePrivy();
   const { wallets: standard } = useStandardWallets();
@@ -114,7 +116,11 @@ function SignInWallet({ config, mint, token, chain }: Props & { chain: Chain }) 
   const [note, setNote] = useState<string | null>(null);
   const [swapping, setSwapping] = useState(false);
   const registered = useRef(false);
-  const wanted = useRef(false);
+  // Counts the person's asks to use the sign-in wallet; the effect below handles each ask once. A pending
+  // ask is kept in sessionStorage too, because a Google sign-in leaves the page and comes back, and should
+  // still end with the wallet connected. (This component only renders in the browser.)
+  const [ask, setAsk] = useState(() => (sessionStorage.getItem(WANT_KEY) ? 1 : 0));
+  const handled = useRef(0);
 
   const privy = standard.find((w) => (w as unknown as { isPrivyWallet?: boolean }).isPrivyWallet);
   const address = privy?.accounts[0]?.address ?? null;
@@ -129,16 +135,18 @@ function SignInWallet({ config, mint, token, chain }: Props & { chain: Chain }) 
 
   // After signing in, pick the sign-in wallet in the adapter, then connect it once it is selected.
   useEffect(() => {
-    if (!wanted.current || !authenticated || !address) return;
+    if (ask === 0 || handled.current === ask || !authenticated || !address) return;
     if (adapter.wallet?.adapter.name !== SIGN_IN_WALLET_NAME) {
       if (adapter.wallets.some((w) => w.adapter.name === SIGN_IN_WALLET_NAME)) adapter.select(SIGN_IN_WALLET_NAME as never);
       return;
     }
-    if (!adapter.connected && !adapter.connecting) {
-      wanted.current = false;
+    if (adapter.connecting) return;
+    handled.current = ask;
+    sessionStorage.removeItem(WANT_KEY);
+    if (!adapter.connected) {
       adapter.connect().catch(() => setNote("The sign-in wallet could not connect. Reload the page and try again."));
     }
-  }, [authenticated, address, adapter]);
+  }, [ask, authenticated, address, adapter]);
 
   const usingIt = adapter.connected && adapter.wallet?.adapter.name === SIGN_IN_WALLET_NAME;
   const wallet = usingIt ? adapter.publicKey?.toBase58() ?? null : null;
@@ -148,7 +156,8 @@ function SignInWallet({ config, mint, token, chain }: Props & { chain: Chain }) 
 
   async function start() {
     setNote(null);
-    wanted.current = true;
+    sessionStorage.setItem(WANT_KEY, "1");
+    setAsk((n) => n + 1);
     if (!authenticated) login();
   }
 
@@ -203,6 +212,8 @@ function SignInWallet({ config, mint, token, chain }: Props & { chain: Chain }) 
   }
 
   async function signOut() {
+    sessionStorage.removeItem(WANT_KEY);
+    handled.current = ask;
     if (usingIt) await adapter.disconnect().catch(() => undefined);
     await logout();
   }
