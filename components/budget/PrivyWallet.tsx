@@ -141,11 +141,17 @@ function SignInWallet({ config, mint, token, chain }: Props & { chain: Chain }) 
       return;
     }
     if (adapter.connecting) return;
-    handled.current = ask;
-    sessionStorage.removeItem(WANT_KEY);
-    if (!adapter.connected) {
-      adapter.connect().catch(() => setNote("The sign-in wallet could not connect. Reload the page and try again."));
-    }
+    // Connect on the next task, not in this effect: just after select(), the wallet provider (a parent)
+    // has not yet subscribed to the new adapter, and this wallet connects without waiting, so connecting
+    // here would emit "connect" before anyone listens and leave the page showing no wallet.
+    const timer = setTimeout(() => {
+      handled.current = ask;
+      sessionStorage.removeItem(WANT_KEY);
+      if (!adapter.connected) {
+        adapter.connect().catch(() => setNote("The sign-in wallet could not connect. Reload the page and try again."));
+      }
+    }, 0);
+    return () => clearTimeout(timer);
   }, [ask, authenticated, address, adapter]);
 
   const usingIt = adapter.connected && adapter.wallet?.adapter.name === SIGN_IN_WALLET_NAME;
