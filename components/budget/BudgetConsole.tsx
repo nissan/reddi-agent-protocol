@@ -13,8 +13,11 @@ import { BUDGET_NETWORK_LABEL, budgetNetwork } from "@/lib/budget/network";
 import { formatUnits, triPriceFromLamports } from "@/lib/sandbox/pricing";
 import { checkBudgetAction, checkBudgetTransaction, type ExpectedAction, type ExpectedOpen } from "@/lib/budget/tx-check";
 import { isPausedError, PAUSED_MESSAGE } from "@redditech/x402-solana/pause";
+import { privyBudgetConfig } from "@/lib/budget/privy";
 
 const WalletMultiButton = dynamic(async () => (await import("@solana/wallet-adapter-react-ui")).WalletMultiButton, { ssr: false });
+/** "Sign in with email or Google" for people with no Solana wallet; its code loads only when the build turns it on. */
+const PrivyWallet = dynamic(() => import("@/components/budget/PrivyWallet"), { ssr: false });
 
 /** The build's Budget network: devnet, or mainnet through the app's own RPC proxy. */
 const NETWORK = budgetNetwork();
@@ -22,6 +25,7 @@ const MAINNET = NETWORK === "solana-mainnet-beta";
 const NETWORK_LABEL = BUDGET_NETWORK_LABEL[NETWORK];
 /** The short name in running copy: "devnet" or "mainnet". */
 const CHAIN = MAINNET ? "mainnet" : "devnet";
+const PRIVY = privyBudgetConfig({ appId: process.env.NEXT_PUBLIC_PRIVY_APP_ID, cardFunding: process.env.NEXT_PUBLIC_BUDGET_CARD_FUNDING }, MAINNET);
 const rpc = () => new Connection(getNetworkProfile().solana.rpcHttp, "confirmed");
 const POLL_MS = 5000;
 const ACTIVATE_POLL_MS = 3000;
@@ -859,6 +863,7 @@ export default function BudgetConsole() {
                 </button>
                 <span className="text-sm text-gray-400">With your wallet set to {NETWORK_LABEL}, it signs twice: a message that lets the RAP relay spend for your agent, then the lock.</span>
               </div>
+              {PRIVY ? <PrivyWallet config={PRIVY} mainnet={MAINNET} mint={t?.mint ?? null} amount={total} token={token} /> : null}
               {offer.qr ? (
                 <div className="space-y-3" data-testid="budget-phone">
                   {!phone ? (
