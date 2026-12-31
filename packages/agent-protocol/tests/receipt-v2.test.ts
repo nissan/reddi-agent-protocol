@@ -8,6 +8,7 @@ import {
   signReddiReceiptV2,
   validateReddiReceiptV2,
   verifyReddiReceiptV2,
+  verifyReddiReceiptV2WithPolicy,
   type ReddiReceiptV2,
   type ReddiReceiptV2Signer,
 } from '../dist/index.js';
@@ -345,5 +346,20 @@ describe('reddi.receipt.v2', () => {
     const retired = validateReddiReceiptV2({ ...v2, schemaVersion: 'reddi.receipt.provider-extension.v1' });
     assert.equal(retired.ok, false);
     if (!retired.ok) assert.equal(retired.errors[0]?.code, 'unsupported_version');
+  });
+});
+
+describe('explicit receipt verification policy', () => {
+  it('preserves v2 checks and rejects disabled or unrecognised proofs', async () => {
+    const provider = testProvider();
+    const signed = await signReddiReceiptV2(receiptFor(provider.address), provider.signer);
+    const allowed = { allowEd25519: true };
+    const verify = verifyReddiReceiptV2WithPolicy;
+    assert.equal(verify(signed, allowed).ok, true);
+    assert.deepEqual(verify(signed, allowed), verifyReddiReceiptV2(signed));
+    assert.equal(verify(signed, allowed, { providerId: testProvider().address }).ok, false);
+    assert.deepEqual(codes(verify(signed, { allowEd25519: false })), ['proof_disallowed']);
+    assert.equal(verify(signed, JSON.parse('{"allowEd25519":"true"}')).ok, false);
+    assert.equal(verify({ ...signed, proof: { ...signed.proof, type: 'unknown' } }, allowed).ok, false);
   });
 });
