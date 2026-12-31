@@ -204,6 +204,7 @@ export type SignedReddiReceiptV2 = {
 export type ReddiReceiptV2ErrorCode =
   | 'malformed_receipt'
   | 'unsupported_version'
+  | 'proof_disallowed'
   | 'malformed_proof'
   | 'signature_invalid'
   | 'provider_mismatch'
@@ -670,4 +671,20 @@ export function verifyReddiReceiptV2Session(chain: readonly unknown[], expected:
     if (s.closed && index !== receipts.length - 1) return broken(index, 'a receipt follows the closing one');
   }
   return { ok: true, receipts, closed: receipts[receipts.length - 1]!.session!.closed };
+}
+
+/**
+ * Opt-in verifier for callers with an explicit local acceptance policy.
+ * V2 only admits Ed25519. Future formats require separate validators.
+ * Never select a verifier from untrusted proof metadata alone.
+ */
+export function verifyReddiReceiptV2WithPolicy(
+  input: unknown,
+  policy: { readonly allowEd25519: boolean },
+  expected: ReddiReceiptV2Expectation = {},
+): ReddiReceiptV2Verification {
+  if (policy?.allowEd25519 !== true) {
+    return { ok: false, errors: [err('proof_disallowed', '$.proof.type', 'local policy does not permit Ed25519 receipts')] };
+  }
+  return verifyReddiReceiptV2(input, expected);
 }
