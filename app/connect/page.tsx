@@ -14,7 +14,9 @@ export const metadata: Metadata = {
   title: "Connect a chat app to your Budget",
   description: "Let Claude, ChatGPT or another chat app spend from your Budget, with a cap you choose.",
   robots: { index: false, follow: false },
-  referrer: "no-referrer",
+  // "same-origin", not "no-referrer": under no-referrer the browser posts this page's forms
+  // with `Origin: null`, and the routes' same-origin check refuses them. Other sites still get no referrer.
+  referrer: "same-origin",
 };
 
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;

@@ -16,6 +16,19 @@ export function authorizeParams(source: Record<string, string | string[] | undef
   return out;
 }
 
+/**
+ * Whether a form post came from our own page. `Sec-Fetch-Site` decides when the browser sends it;
+ * then `Origin` must be ours, or the literal "null" a browser sends for a same-origin post from a
+ * page with a no-referrer policy. Without `Sec-Fetch-Site`, `Origin` (if any) must be ours exactly.
+ */
+export function sameOriginForm(site: string | null, from: string | null, origin: string): boolean {
+  if (site) {
+    if (site !== "same-origin") return false;
+    return !from || from === origin || from === "null";
+  }
+  return !from || from === origin;
+}
+
 /** `/connect` again with the same request and a result code to show. */
 export function backToConnect(origin: string, params: Record<string, string | undefined>, extra: Record<string, string>): string {
   const url = new URL("/connect", origin);

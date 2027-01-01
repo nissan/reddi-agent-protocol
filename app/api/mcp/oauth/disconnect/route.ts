@@ -1,5 +1,5 @@
 import { disconnectAll } from "@/lib/mcp-connector/oauth";
-import { backToConnect } from "@/lib/mcp-connector/form";
+import { backToConnect, sameOriginForm } from "@/lib/mcp-connector/form";
 import { connectLimited, connectorRuntime, readFields } from "@/lib/mcp-connector/runtime";
 
 export const runtime = "nodejs";
@@ -14,7 +14,7 @@ export async function POST(request: Request) {
   const { origin } = rt.deps;
   const site = request.headers.get("sec-fetch-site");
   const from = request.headers.get("origin");
-  if ((site && site !== "same-origin") || (from && from !== origin)) return seeOther(backToConnect(origin, {}, { error: "cross_site" }));
+  if (!sameOriginForm(site, from, origin)) return seeOther(backToConnect(origin, {}, { error: "cross_site" }));
   if (await connectLimited(request, "form")) return seeOther(backToConnect(origin, {}, { error: "rate_limited" }));
   const fields = (await readFields(request)) ?? {};
   const result = await disconnectAll({ key: fields.key }, rt.deps);
