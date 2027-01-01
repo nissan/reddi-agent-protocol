@@ -24,6 +24,16 @@ export function backToConnect(origin: string, params: Record<string, string | un
   return url.toString();
 }
 
+/**
+ * Whether a form post did not come from our own page. `Sec-Fetch-Site` is set by the browser and
+ * cannot be forged by a page, so "same-origin" wins even when `Origin` is "null" (sent under a
+ * no-referrer policy or from a privacy mode). Without it, a present `Origin` must be ours.
+ */
+export function crossSite(site: string | null, from: string | null, origin: string): boolean {
+  if (site) return site !== "same-origin";
+  return Boolean(from) && from !== origin;
+}
+
 /** The page's words for each result code (no code echoes what the person typed). */
 export const CONNECT_MESSAGES: Record<string, string> = {
   budget_key_invalid: "That Budget key is not valid here. Copy the whole key from your Budget page, and check you are on the right network.",

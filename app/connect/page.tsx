@@ -14,7 +14,9 @@ export const metadata: Metadata = {
   title: "Connect a chat app to your Budget",
   description: "Let Claude, ChatGPT or another chat app spend from your Budget, with a cap you choose.",
   robots: { index: false, follow: false },
-  referrer: "no-referrer",
+  // "same-origin", not "no-referrer": under no-referrer browsers send `Origin: null` on the form post,
+  // which the authorize route refused as cross-site (#1378 Grok Bot run, 1 Jan 2027).
+  referrer: "same-origin",
 };
 
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;

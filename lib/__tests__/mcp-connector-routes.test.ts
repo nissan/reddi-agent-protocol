@@ -3,6 +3,8 @@
  * form, token and refresh, revoke, disconnect, discovery and the mainnet
  * switch, through the real route handlers with in-memory stores.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 jest.mock("server-only", () => ({}));
 
 import { createHash, randomBytes } from "crypto";
@@ -129,6 +131,24 @@ describe("connector OAuth routes", () => {
     expect(new URL(cross.headers.get("location")!).searchParams.get("error")).toBe("cross_site");
     const forged = await POST(new Request(`${ORIGIN}/api/mcp/oauth/authorize`, form({ ...params, form_token: "1.abc", key: KEY }, { origin: ORIGIN })));
     expect(new URL(forged.headers.get("location")!).searchParams.get("error")).toBe("form_expired");
+  });
+
+  it("accepts our own page's post when the browser sends Origin: null (no-referrer)", async () => {
+    const clientId = await register();
+    const { params, form_token } = await connectFlow(clientId);
+    const { POST } = await import("@/app/api/mcp/oauth/authorize/route");
+    const res = await POST(new Request(`${ORIGIN}/api/mcp/oauth/authorize`, form({ ...params, form_token, key: `rap_budget_${"Q".repeat(40)}.${ID}` }, { origin: "null", "sec-fetch-site": "same-origin" })));
+    expect(new URL(res.headers.get("location")!).searchParams.get("error")).toBe("budget_key_invalid");
+    const bare = await POST(new Request(`${ORIGIN}/api/mcp/oauth/authorize`, form({ ...params, form_token, key: KEY }, { origin: "null" })));
+    expect(new URL(bare.headers.get("location")!).searchParams.get("error")).toBe("cross_site");
+    const sameSite = await POST(new Request(`${ORIGIN}/api/mcp/oauth/authorize`, form({ ...params, form_token, key: KEY }, { origin: ORIGIN, "sec-fetch-site": "same-site" })));
+    expect(new URL(sameSite.headers.get("location")!).searchParams.get("error")).toBe("cross_site");
+  });
+
+  it("keeps the connect page's referrer policy from blanking the form's Origin", () => {
+    const page = readFileSync(join(process.cwd(), "app/connect/page.tsx"), "utf8");
+    expect(page).toMatch(/referrer: "same-origin"/);
+    expect(page).not.toMatch(/referrer: "no-referrer"/);
   });
 
   it("disconnects every app by key", async () => {

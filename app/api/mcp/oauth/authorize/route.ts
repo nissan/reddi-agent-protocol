@@ -1,5 +1,5 @@
 import { consent, formTokenValid, readAuthorizeRequest } from "@/lib/mcp-connector/oauth";
-import { authorizeParams, backToConnect } from "@/lib/mcp-connector/form";
+import { authorizeParams, backToConnect, crossSite } from "@/lib/mcp-connector/form";
 import { connectLimited, connectorRuntime, readFields } from "@/lib/mcp-connector/runtime";
 
 export const runtime = "nodejs";
@@ -22,7 +22,7 @@ export async function POST(request: Request) {
   // The form must come from our own page (defence in depth beside the signed form token).
   const site = request.headers.get("sec-fetch-site");
   const from = request.headers.get("origin");
-  if ((site && site !== "same-origin") || (from && from !== origin)) return seeOther(backToConnect(origin, params, { error: "cross_site" }));
+  if (crossSite(site, from, origin)) return seeOther(backToConnect(origin, params, { error: "cross_site" }));
   if (await connectLimited(request, "form")) return seeOther(backToConnect(origin, params, { error: "rate_limited" }));
   const read = readAuthorizeRequest(params, { serverSecret: rt.deps.serverSecret, resource: rt.deps.resource });
   if (!read.ok) return seeOther(read.kind === "redirect" ? read.redirect : backToConnect(origin, params, {}));
