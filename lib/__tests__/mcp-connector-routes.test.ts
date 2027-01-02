@@ -131,6 +131,19 @@ describe("connector OAuth routes", () => {
     expect(new URL(forged.headers.get("location")!).searchParams.get("error")).toBe("form_expired");
   });
 
+  it("accepts the page's own form posted with Origin: null (no-referrer) but not from another site", async () => {
+    const clientId = await register();
+    const { params, form_token } = await connectFlow(clientId);
+    const { POST } = await import("@/app/api/mcp/oauth/authorize/route");
+    const wrong = `rap_budget_${"Q".repeat(40)}.${ID}`;
+    const own = await POST(new Request(`${ORIGIN}/api/mcp/oauth/authorize`, form({ ...params, form_token, key: wrong }, { origin: "null", "sec-fetch-site": "same-origin" })));
+    expect(new URL(own.headers.get("location")!).searchParams.get("error")).toBe("budget_key_invalid");
+    const sandboxed = await POST(new Request(`${ORIGIN}/api/mcp/oauth/authorize`, form({ ...params, form_token, key: KEY }, { origin: "null", "sec-fetch-site": "cross-site" })));
+    expect(new URL(sandboxed.headers.get("location")!).searchParams.get("error")).toBe("cross_site");
+    const bare = await POST(new Request(`${ORIGIN}/api/mcp/oauth/authorize`, form({ ...params, form_token, key: KEY }, { origin: "null" })));
+    expect(new URL(bare.headers.get("location")!).searchParams.get("error")).toBe("cross_site");
+  });
+
   it("disconnects every app by key", async () => {
     const clientId = await register();
     await connectFlow(clientId);
